@@ -1,5 +1,5 @@
 <?php
-$repo = 'fpp-plugin-3117lights';
+$repo = '3117Lights';
 $dataDir = $settings['mediaDirectory'] . "/plugindata/$repo";
 $logFile = $settings['logDirectory'] . "/plugin-$repo.log";
 $keyFile = "$dataDir/apikey";

@@ -3,7 +3,7 @@
 : "${FPPDIR:=/opt/fpp}"
 . "${FPPDIR}/scripts/common"
 
-REPO=fpp-plugin-3117lights
+REPO=3117Lights
 "$(dirname "$0")/stop-daemon.sh"
 
 if [ "${FPP_PLUGIN_REINSTALL:-0}" != "1" ]; then

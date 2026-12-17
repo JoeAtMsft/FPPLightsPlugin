@@ -10,7 +10,7 @@ import threading
 import urllib.parse
 import urllib.request
 
-REPO = "fpp-plugin-3117lights"
+REPO = "3117Lights"
 MEDIADIR = os.environ.get("MEDIADIR", "/home/fpp/media")
 LOGDIR = os.environ.get("LOGDIR", os.path.join(MEDIADIR, "logs"))
 CONFIG = os.path.join(MEDIADIR, "config", "plugin." + REPO)

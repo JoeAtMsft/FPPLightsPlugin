@@ -2,7 +2,7 @@
 : "${FPPDIR:=/opt/fpp}"
 . "${FPPDIR}/scripts/common"
 
-REPO=fpp-plugin-3117lights
+REPO=3117Lights
 PIDFILE="${MEDIADIR}/plugindata/${REPO}/daemon.pid"
 
 if [ -f "${PIDFILE}" ] && kill -0 "$(cat "${PIDFILE}")" 2>/dev/null; then
