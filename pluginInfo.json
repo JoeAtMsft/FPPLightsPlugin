@@ -1,0 +1,41 @@
+{
+	"repoName": "fpp-plugin-3117lights",
+	"name": "3117 Lights",
+	"author": "JoeAtMsft",
+	"description": "Connects FPP to 3117lights.com. While enabled it sends the playing song name and position to 3117lights.com, and starts the songs that website visitors request.",
+	"homeURL": "https://github.com/JoeAtMsft/FPPLightsPlugin",
+	"srcURL": "https://github.com/JoeAtMsft/FPPLightsPlugin.git",
+	"bugURL": "https://github.com/JoeAtMsft/FPPLightsPlugin/issues",
+	"allowUpdates": 1,
+	"releaseNotesStyle": "gitHistory",
+	"privacy": {
+		"summary": "Sends the playing song to 3117lights.com and starts songs that website visitors request. Off until you turn it on.",
+		"sends": [
+			{
+				"to": "3117lights.com",
+				"what": "the playing song name and position",
+				"why": "so the website can show what is playing and keep guests' audio in step",
+				"alwaysOn": false
+			}
+		],
+		"collects": [],
+		"sensors": [],
+		"remoteAccess": "none",
+		"systemChanges": [
+			{
+				"kind": "service",
+				"what": "Runs a small background helper while FPP is running; it stops when FPP stops or the plugin is removed."
+			}
+		],
+		"closedCode": false,
+		"other": "Starts a playlist on this player when a website visitor requests a song. The website key is kept in plugindata, not config."
+	},
+	"versions": [
+		{
+			"minFPPVersion": "10.0",
+			"maxFPPVersion": "0",
+			"branch": "main",
+			"sha": ""
+		}
+	]
+}
