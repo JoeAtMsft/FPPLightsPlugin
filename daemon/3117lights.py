@@ -7,6 +7,8 @@ import os
 import re
 import signal
 import threading
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -20,6 +22,9 @@ PIDFILE = os.path.join(DATADIR, "daemon.pid")
 FPP = "http://127.0.0.1"
 ALLOWED_INSERT = ("Insert Playlist After Current", "Insert Playlist Immediate")
 POLL_SECONDS = 3
+RETRY_PAUSE_SECONDS = 15
+MIN_START_GAP_SECONDS = 10
+last_start = 0.0
 
 stop = threading.Event()
 log = logging.getLogger(REPO)
@@ -33,7 +38,7 @@ def setup_logging():
 
 
 def load_settings():
-    cfg = {"Enabled": "0", "SiteUrl": "https://3117lights.com", "InsertCommand": ALLOWED_INSERT[0]}
+    cfg = {"Enabled": "0", "SiteUrl": "https://3117lights.com"}
     try:
         with open(CONFIG, encoding="utf-8") as f:
             for line in f:
@@ -46,11 +51,25 @@ def load_settings():
 
 
 def read_key():
+    return read_secret(KEYFILE)
+
+
+def read_secret(path):
     try:
-        with open(KEYFILE, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return f.read().strip()
     except OSError:
         return ""
+
+
+def fpp(method, path, body=None):
+    """Call this player's own API; FPP lets requests from 127.0.0.1 skip the UI password."""
+    try:
+        return http(method, FPP + path, body)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise RuntimeError("FPP rejected the API call (%d)" % e.code)
+        raise
 
 
 def http(method, url, body=None, headers=None):
@@ -65,7 +84,7 @@ def http(method, url, body=None, headers=None):
 
 
 def fpp_status():
-    st = http("GET", FPP + "/api/fppd/status")
+    st = fpp("GET", "/api/fppd/status")
 
     def num(key):
         try:
@@ -74,7 +93,7 @@ def fpp_status():
             return 0
 
     return {
-        "playing": st.get("status_name") == "playing",
+        "playing": st.get("status_name", "idle") != "idle",
         "playlist": (st.get("current_playlist") or {}).get("playlist", ""),
         "sequence": st.get("current_sequence", ""),
         "title": st.get("current_song", ""),
@@ -83,11 +102,27 @@ def fpp_status():
     }
 
 
-def start_request(playlist, playing, insert_command):
-    if playing:
-        http("POST", FPP + "/api/command", {"command": insert_command, "args": [playlist, 1, 1]})
-    else:
-        http("GET", FPP + "/api/playlist/" + urllib.parse.quote(playlist) + "/start")
+def run_command(name, args):
+    return fpp("POST", "/api/command/" + urllib.parse.quote(name), args)
+
+
+def start_request(req, playing):
+    playlist = req["playlist"]
+    if not playing:
+        run_command("Start Playlist", [playlist])
+        return
+    # The website decides: "now" pauses the current song, "after" waits for it to end.
+    command = ALLOWED_INSERT[1] if req.get("when") == "now" else ALLOWED_INSERT[0]
+    run_command(command, [playlist])
+
+
+def check_request(req):
+    # Never act on a malformed or too-frequent instruction, whatever the website sends.
+    global last_start
+    if not re.match(r"^[^\x00-\x1f\x7f]{1,200}$", str(req.get("playlist", ""))) or req.get("when") not in ("now", "after"):
+        raise ValueError("rejected malformed start instruction")
+    if time.time() - last_start < MIN_START_GAP_SECONDS:
+        raise ValueError("rejected: starting songs too quickly")
 
 
 def already_running():
@@ -104,6 +139,7 @@ def already_running():
 
 
 def main():
+    global last_start
     setup_logging()
     os.makedirs(DATADIR, mode=0o700, exist_ok=True)
     if already_running():
@@ -134,12 +170,14 @@ def main():
             req = reply.get("play")
             if req:
                 try:
-                    command = cfg["InsertCommand"] if cfg["InsertCommand"] in ALLOWED_INSERT else ALLOWED_INSERT[0]
-                    start_request(req["playlist"], status["playing"], command)
-                    log.info("started requested song: %s", req["playlist"])
+                    check_request(req)
+                    start_request(req, status["playing"])
+                    last_start = time.time()
+                    log.info("started requested song (%s): %s", req.get("when"), req["playlist"])
                 except Exception as e:
                     log.error("could not start %s: %s", req.get("playlist"), e)
-                    failed = req["requestId"]
+                    failed = req.get("requestId")
+                    stop.wait(RETRY_PAUSE_SECONDS)
         except Exception as e:
             if str(e) != last_error:
                 log.error("%s", e)

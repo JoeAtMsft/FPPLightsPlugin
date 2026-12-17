@@ -3,25 +3,19 @@ $repo = '3117Lights';
 $dataDir = $settings['mediaDirectory'] . "/plugindata/$repo";
 $logFile = $settings['logDirectory'] . "/plugin-$repo.log";
 $keyFile = "$dataDir/apikey";
-$insertCommands = array('Insert Playlist After Current', 'Insert Playlist Immediate');
 $notice = '';
 $noticeClass = 'alert-success';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $siteUrl = rtrim(trim($_POST['SiteUrl'] ?? ''), '/');
-    $insert = $_POST['InsertCommand'] ?? '';
     $apiKey = trim($_POST['ApiKey'] ?? '');
 
     if (!preg_match('#^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$#', $siteUrl)) {
         $notice = 'Site address must look like https://3117lights.com';
         $noticeClass = 'alert-danger';
-    } elseif (!in_array($insert, $insertCommands, true)) {
-        $notice = 'Unknown request command.';
-        $noticeClass = 'alert-danger';
     } else {
         WriteSettingToFile('Enabled', isset($_POST['Enabled']) ? '1' : '0', $repo);
         WriteSettingToFile('SiteUrl', $siteUrl, $repo);
-        WriteSettingToFile('InsertCommand', $insert, $repo);
         if ($apiKey !== '') {
             if (!is_dir($dataDir)) {
                 mkdir($dataDir, 0700, true);
@@ -35,7 +29,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 $enabled = ReadSettingFromFile('Enabled', $repo) === '1';
 $siteUrl = ReadSettingFromFile('SiteUrl', $repo) ?: 'https://3117lights.com';
-$insert = ReadSettingFromFile('InsertCommand', $repo) ?: $insertCommands[0];
 $keySaved = file_exists($keyFile);
 
 $pid = @trim((string) @file_get_contents("$dataDir/daemon.pid"));
@@ -68,14 +61,6 @@ $logTail = file_exists($logFile) ? shell_exec('tail -n 20 ' . escapeshellarg($lo
             <label class="form-label" for="ApiKey">FPP key <?= $keySaved ? '(saved; leave blank to keep)' : '(required)' ?></label>
             <input class="form-control" type="password" id="ApiKey" name="ApiKey" autocomplete="off">
             <div class="form-text">The same value as FPP_API_KEY on the website.</div>
-        </div>
-        <div class="mb-3">
-            <label class="form-label" for="InsertCommand">How requested songs start while something is playing</label>
-            <select class="form-select" id="InsertCommand" name="InsertCommand">
-                <?php foreach ($insertCommands as $c) { ?>
-                    <option value="<?= htmlspecialchars($c) ?>" <?= $c === $insert ? 'selected' : '' ?>><?= htmlspecialchars($c) ?></option>
-                <?php } ?>
-            </select>
         </div>
         <button type="submit" class="btn btn-primary">Save</button>
     </form>

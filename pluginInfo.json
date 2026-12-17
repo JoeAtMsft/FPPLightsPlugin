@@ -28,7 +28,7 @@
 			}
 		],
 		"closedCode": false,
-		"other": "Starts a playlist on this player when a website visitor requests a song. The website key is kept in plugindata, not config."
+		"other": "Starts a playlist on this player when a website visitor requests a song, and may cut an intermission song short to do so. The website key is kept in plugindata, not config."
 	},
 	"versions": [
 		{
