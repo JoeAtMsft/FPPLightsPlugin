@@ -10,6 +10,16 @@ FPP plugin that reports playback to the 3117 Lights website and starts visitor-r
 
 The installed folder can be named `3117Lights`, `FPPLightsPlugin`, or another name. Startup resolves the helper relative to the script, not a hard-coded folder. Settings and private data still use the stable `3117Lights` namespace so updates retain configuration.
 
+## Playback names
+
+The status payload reports both sequence and audio/media names:
+
+- `title`: the sequence filename without its directory or `.fseq` extension (for example, `Jingle Bells`). Falls back to the audio/media filename when no sequence is playing.
+- `sequence`: the original FPP `current_sequence` filename, unchanged.
+- `media`: the original FPP `current_song` audio/media filename, unchanged (for example, `Jingle Bells FM.mp3`).
+
+The website should display `title` for **Now Twinkling** and can use `sequence` or `media` for matching and diagnostics. The title is derived from the sequence filename, not a separately configured website display-name mapping.
+
 ## Troubleshooting
 
 - **Not running:** click **Start helper** (saving settings also attempts to start it). If startup fails, the page displays the failure and the recent log, including Python startup errors. Re-run the plugin update/install if it reports permission errors.
@@ -25,6 +35,11 @@ The recent-log panel is a snapshot; click **Refresh status and log** to update i
 The plugin version is stored once in [pluginInfo.json](pluginInfo.json), displayed on the settings page, and included in the helper's startup log. FPP still detects updates through Git on `main`; the `versions` array defines FPP compatibility, not plugin release numbers.
 
 For each release, update the top-level `version`, commit the release changes, and tag that commit with the corresponding `v`-prefixed version (for example, `v0.1.1`). Push both the commit and tag. Do not tag an older commit while release changes are still uncommitted.
+
+### 0.1.2
+
+- Use the sequence name without its directory or `.fseq` extension as the playback title.
+- Report the original sequence and audio/media filenames separately.
 
 ### 0.1.1
 

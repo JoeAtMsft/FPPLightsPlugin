@@ -128,8 +128,36 @@ class DaemonTests(unittest.TestCase):
         with mock.patch.object(lights, "fpp", return_value=status):
             self.assertEqual(lights.fpp_status(), {
                 "playing": True, "playlist": "Show", "sequence": "Carol.fseq",
-                "title": "Carol.mp3", "secondsRemaining": 42, "secondsPlayed": 18,
+                "title": "Carol", "media": "Carol.mp3", "secondsRemaining": 42, "secondsPlayed": 18,
             })
+
+    def test_title_prefers_sequence_name_and_preserves_audio(self):
+        for sequence in ("Jingle Bells.fseq", "Christmas/Jingle Bells.FSEQ", r"Christmas\Jingle Bells.fseq"):
+            with self.subTest(sequence=sequence), mock.patch.object(lights, "fpp", return_value={
+                "status_name": "playing", "current_sequence": sequence,
+                "current_song": "Jingle Bells FM.mp3",
+            }):
+                status = lights.fpp_status()
+            self.assertEqual(status["title"], "Jingle Bells")
+            self.assertEqual(status["sequence"], sequence)
+            self.assertEqual(status["media"], "Jingle Bells FM.mp3")
+
+    def test_sequence_only_playback_has_title(self):
+        with mock.patch.object(lights, "fpp", return_value={
+            "status_name": "playing", "current_sequence": "Silent Night.fseq",
+        }):
+            status = lights.fpp_status()
+        self.assertEqual(status["title"], "Silent Night")
+        self.assertEqual(status["media"], "")
+
+    def test_audio_only_playback_keeps_media_title(self):
+        with mock.patch.object(lights, "fpp", return_value={
+            "status_name": "playing", "current_sequence": None, "current_song": "Carol.mp3",
+        }):
+            status = lights.fpp_status()
+        self.assertEqual(status["title"], "Carol.mp3")
+        self.assertEqual(status["media"], "Carol.mp3")
+        self.assertEqual(status["sequence"], "")
 
     def test_idle_defaults_and_invalid_timing(self):
         with mock.patch.object(lights, "fpp", return_value={"status_name": "idle", "seconds_played": "bad"}):
@@ -137,6 +165,22 @@ class DaemonTests(unittest.TestCase):
         self.assertFalse(status["playing"])
         self.assertEqual(status["secondsPlayed"], 0)
         self.assertEqual(status["playlist"], "")
+        self.assertEqual(status["title"], "")
+        self.assertEqual(status["sequence"], "")
+        self.assertEqual(status["media"], "")
+
+    def test_reporting_posts_sequence_title_and_audio_name(self):
+        self.configured()
+        with mock.patch.object(lights, "http", side_effect=[{
+            "status_name": "playing", "current_sequence": "Jingle Bells.fseq",
+            "current_song": "Jingle Bells FM.mp3",
+        }, {}]) as http:
+            text = self.run_loop()
+        payload = http.call_args.args[2]
+        self.assertEqual(payload["title"], "Jingle Bells")
+        self.assertEqual(payload["sequence"], "Jingle Bells.fseq")
+        self.assertEqual(payload["media"], "Jingle Bells FM.mp3")
+        self.assertIn("title=Jingle Bells media=Jingle Bells FM.mp3", text)
 
     def test_reporting_posts_and_logs_success_without_key(self):
         self.configured()

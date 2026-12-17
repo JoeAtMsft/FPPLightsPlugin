@@ -103,11 +103,20 @@ def fpp_status():
         except (TypeError, ValueError):
             return 0
 
+    sequence = st.get("current_sequence") or ""
+    media = st.get("current_song") or ""
+    # The media filename can differ from the sequence's public-facing name.
+    # Preserve both raw names, but prefer the sequence for the website title.
+    title = sequence.replace("\\", "/").rsplit("/", 1)[-1]
+    if title.lower().endswith(".fseq"):
+        title = title[:-5]
+
     return {
         "playing": st.get("status_name", "idle") != "idle",
         "playlist": (st.get("current_playlist") or {}).get("playlist", ""),
-        "sequence": st.get("current_sequence", ""),
-        "title": st.get("current_song", ""),
+        "sequence": sequence,
+        "media": media,
+        "title": title or media,
         "secondsRemaining": num("seconds_remaining"),
         "secondsPlayed": num("seconds_played"),
     }
@@ -199,9 +208,9 @@ def main():
             except Exception as e:
                 raise RuntimeError("website /api/fpp/status failed: %s" % e) from e
             failed = None
-            playback = (status["playing"], status["playlist"], status["sequence"], status["title"])
+            playback = (status["playing"], status["playlist"], status["sequence"], status["title"], status["media"])
             if last_error is not None or playback != last_playback:
-                log.info("website accepted playback: playing=%s playlist=%s sequence=%s title=%s",
+                log.info("website accepted playback: playing=%s playlist=%s sequence=%s title=%s media=%s",
                          *playback)
                 last_playback = playback
             last_error = None
