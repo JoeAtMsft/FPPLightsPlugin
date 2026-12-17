@@ -1,42 +1,86 @@
 <?php
 $repo = '3117Lights';
+$releaseInfo = json_decode((string) @file_get_contents(__DIR__ . '/pluginInfo.json'), true);
+$pluginVersion = $releaseInfo['version'] ?? 'unknown';
 $dataDir = $settings['mediaDirectory'] . "/plugindata/$repo";
 $logFile = $settings['logDirectory'] . "/plugin-$repo.log";
 $keyFile = "$dataDir/apikey";
 $notice = '';
 $noticeClass = 'alert-success';
+$startHelper = false;
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'start') {
+    $startHelper = true;
+    $notice = 'Helper start requested.';
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $siteUrl = rtrim(trim($_POST['SiteUrl'] ?? ''), '/');
     $apiKey = trim($_POST['ApiKey'] ?? '');
 
     if (!preg_match('#^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$#', $siteUrl)) {
         $notice = 'Site address must look like https://3117lights.com';
         $noticeClass = 'alert-danger';
+    } elseif (isset($_POST['Enabled']) && $apiKey === '' && trim((string) @file_get_contents($keyFile)) === '') {
+        $notice = 'Enter an FPP key before enabling the connection.';
+        $noticeClass = 'alert-danger';
     } else {
-        WriteSettingToFile('Enabled', isset($_POST['Enabled']) ? '1' : '0', $repo);
-        WriteSettingToFile('SiteUrl', $siteUrl, $repo);
+        $saveOk = true;
         if ($apiKey !== '') {
-            if (!is_dir($dataDir)) {
-                mkdir($dataDir, 0700, true);
+            $saveOk = is_dir($dataDir) || @mkdir($dataDir, 0700, true);
+            if ($saveOk) {
+                // Restrict permissions before writing the secret, including on first save.
+                $keyHandle = @fopen($keyFile, 'c');
+                $saveOk = $keyHandle !== false && @chmod($keyFile, 0600);
+                if ($keyHandle !== false) {
+                    fclose($keyHandle);
+                }
+                if ($saveOk) {
+                    $saveOk = @file_put_contents($keyFile, $apiKey, LOCK_EX) === strlen($apiKey);
+                }
             }
-            file_put_contents($keyFile, $apiKey);
-            chmod($keyFile, 0600);
         }
-        $notice = 'Saved. The helper picks up changes within a few seconds.';
+        $enabledValue = isset($_POST['Enabled']) ? '1' : '0';
+        // Verify persisted values; older FPP releases do not return a save result.
+        WriteSettingToFile('SiteUrl', $siteUrl, $repo);
+        WriteSettingToFile('Enabled', $saveOk ? $enabledValue : '0', $repo);
+        $saveOk = $saveOk && ReadSettingFromFile('SiteUrl', $repo) === $siteUrl
+            && ReadSettingFromFile('Enabled', $repo) === $enabledValue;
+        if ($saveOk) {
+            $notice = 'Saved. The helper picks up changes within a few seconds.';
+            $startHelper = true;
+        } else {
+            $notice = 'Could not save settings or the FPP key. Check plugin data/config permissions and run the plugin update/install again.';
+            $noticeClass = 'alert-danger';
+        }
+    }
+}
+
+if ($startHelper) {
+    $output = array();
+    $exitCode = 1;
+    $command = 'env FPPDIR=' . escapeshellarg($settings['fppDir'] ?? '/opt/fpp')
+        . ' MEDIADIR=' . escapeshellarg($settings['mediaDirectory'])
+        . ' /bin/bash ' . escapeshellarg(__DIR__ . '/scripts/postStart.sh') . ' 2>&1';
+    exec($command, $output, $exitCode);
+    if ($exitCode !== 0) {
+        $notice .= ' The helper could not start. Check the recent log below. '
+            . implode("\n", $output);
+        $noticeClass = 'alert-danger';
     }
 }
 
 $enabled = ReadSettingFromFile('Enabled', $repo) === '1';
 $siteUrl = ReadSettingFromFile('SiteUrl', $repo) ?: 'https://3117lights.com';
-$keySaved = file_exists($keyFile);
+$keySaved = trim((string) @file_get_contents($keyFile)) !== '';
 
 $pid = @trim((string) @file_get_contents("$dataDir/daemon.pid"));
-$running = ctype_digit($pid) && file_exists("/proc/$pid");
+$running = ctype_digit($pid) && (int) $pid > 1
+    && strpos((string) @file_get_contents("/proc/$pid/cmdline"), '3117lights.py') !== false;
+clearstatcache(true, $logFile);
 $logTail = file_exists($logFile) ? shell_exec('tail -n 20 ' . escapeshellarg($logFile)) : '';
+$refreshUrl = '?plugin=' . rawurlencode(basename(__DIR__)) . '&page=content.php';
 ?>
 <div class="container-fluid">
-    <h2>3117 Lights</h2>
+    <h2>3117 Lights <small class="text-body-secondary">v<?= htmlspecialchars((string) $pluginVersion) ?></small></h2>
     <p>Reports what is playing to the website and starts songs that visitors request. Nothing is sent until you enable it below.</p>
 
     <?php if ($notice !== '') { ?>
@@ -45,8 +89,14 @@ $logTail = file_exists($logFile) ? shell_exec('tail -n 20 ' . escapeshellarg($lo
 
     <p>Helper:
         <strong class="<?= $running ? 'text-success' : 'text-danger' ?>"><?= $running ? 'running' : 'not running' ?></strong>
-        <?php if (!$running) { ?><span class="text-body-secondary">(it starts with FPPD; restart FPPD if you just installed)</span><?php } ?>
+        <?php if (!$running) { ?><span class="text-body-secondary">(use Start helper below; startup failures appear in the log)</span><?php } ?>
     </p>
+
+    <form method="post" class="mb-3">
+        <button type="submit" name="action" value="start" class="btn btn-secondary" <?= $running ? 'disabled' : '' ?>>Start helper</button>
+        <a class="btn btn-outline-secondary" href="<?= htmlspecialchars($refreshUrl) ?>">Refresh status and log</a>
+    </form>
+    <p class="text-body-secondary">Running means the helper is alive, not necessarily connected. The log shows disabled/missing-key states, connection errors, and playback accepted by the website.</p>
 
     <form method="post" class="mb-4 col-12 col-lg-6">
         <div class="form-check form-switch mb-3">

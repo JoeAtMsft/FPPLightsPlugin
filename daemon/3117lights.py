@@ -13,8 +13,8 @@ import urllib.parse
 import urllib.request
 
 REPO = "3117Lights"
-MEDIADIR = os.environ.get("MEDIADIR", "/home/fpp/media")
-LOGDIR = os.environ.get("LOGDIR", os.path.join(MEDIADIR, "logs"))
+MEDIADIR = os.environ.get("MEDIADIR") or "/home/fpp/media"
+LOGDIR = os.environ.get("LOGDIR") or os.path.join(MEDIADIR, "logs")
 CONFIG = os.path.join(MEDIADIR, "config", "plugin." + REPO)
 DATADIR = os.path.join(MEDIADIR, "plugindata", REPO)
 KEYFILE = os.path.join(DATADIR, "apikey")
@@ -30,7 +30,20 @@ stop = threading.Event()
 log = logging.getLogger(REPO)
 
 
+def plugin_version():
+    """Use the same release metadata as the settings page."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pluginInfo.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            info = json.load(f)
+        version = info.get("version") if isinstance(info, dict) else None
+        return version if isinstance(version, str) and version else "unknown"
+    except (OSError, ValueError):
+        return "unknown"
+
+
 def setup_logging():
+    os.makedirs(LOGDIR, exist_ok=True)
     handler = logging.handlers.WatchedFileHandler(os.path.join(LOGDIR, "plugin-%s.log" % REPO))
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     log.addHandler(handler)
@@ -66,10 +79,8 @@ def fpp(method, path, body=None):
     """Call this player's own API; FPP lets requests from 127.0.0.1 skip the UI password."""
     try:
         return http(method, FPP + path, body)
-    except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            raise RuntimeError("FPP rejected the API call (%d)" % e.code)
-        raise
+    except Exception as e:
+        raise RuntimeError("local FPP API %s failed: %s" % (path, e)) from e
 
 
 def http(method, url, body=None, headers=None):
@@ -129,6 +140,8 @@ def already_running():
     try:
         with open(PIDFILE) as f:
             pid = int(f.read().strip())
+        if pid <= 1:
+            return False
         if pid == os.getpid():
             return False
         os.kill(pid, 0)
@@ -148,14 +161,29 @@ def main():
         f.write(str(os.getpid()))
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-    log.info("started")
+    log.info("started (version %s)", plugin_version())
 
     failed = None
     last_error = None
+    last_state = None
+    last_playback = None
     while not stop.is_set():
         cfg = load_settings()
         key = read_key()
         site = cfg["SiteUrl"].rstrip("/")
+        if cfg["Enabled"] != "1":
+            state = "disabled; enable the connection on the plugin settings page"
+        elif not key:
+            state = "waiting for an FPP key; save a key on the plugin settings page (or check key file permissions)"
+        elif not site.startswith("https://"):
+            state = "waiting for a valid HTTPS site address"
+        else:
+            state = "reporting playback to %s" % site
+        if state != last_state:
+            log.info("%s", state)
+            last_state = state
+            last_error = None
+            last_playback = None
         if cfg["Enabled"] != "1" or not key or not site.startswith("https://"):
             stop.wait(5)
             continue
@@ -164,8 +192,18 @@ def main():
             payload = dict(status)
             if failed:
                 payload["failed"] = failed
-                failed = None
-            reply = http("POST", site + "/api/fpp/status", payload, {"X-Api-Key": key})
+            try:
+                reply = http("POST", site + "/api/fpp/status", payload, {"X-Api-Key": key})
+                if not isinstance(reply, dict):
+                    raise ValueError("expected a JSON object in the response")
+            except Exception as e:
+                raise RuntimeError("website /api/fpp/status failed: %s" % e) from e
+            failed = None
+            playback = (status["playing"], status["playlist"], status["sequence"], status["title"])
+            if last_error is not None or playback != last_playback:
+                log.info("website accepted playback: playing=%s playlist=%s sequence=%s title=%s",
+                         *playback)
+                last_playback = playback
             last_error = None
             req = reply.get("play")
             if req:

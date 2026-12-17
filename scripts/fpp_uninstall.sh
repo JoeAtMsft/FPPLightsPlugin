@@ -4,7 +4,7 @@
 . "${FPPDIR}/scripts/common"
 
 REPO=3117Lights
-"$(dirname "$0")/stop-daemon.sh"
+/bin/bash "$(dirname "$0")/stop-daemon.sh" || exit 1
 
 if [ "${FPP_PLUGIN_REINSTALL:-0}" != "1" ]; then
     rm -rf "${MEDIADIR}/plugindata/${REPO}"

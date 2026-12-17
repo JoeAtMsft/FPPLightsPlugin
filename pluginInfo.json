@@ -1,6 +1,7 @@
 {
 	"repoName": "3117Lights",
 	"name": "3117 Lights",
+	"version": "0.1.1",
 	"author": "JoeAtMsft",
 	"description": "Connects FPP to 3117lights.com. While enabled it sends the playing song name and position to 3117lights.com, and starts the songs that website visitors request.",
 	"homeURL": "https://github.com/JoeAtMsft/FPPLightsPlugin",
