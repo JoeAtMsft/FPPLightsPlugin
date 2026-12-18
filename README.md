@@ -50,6 +50,10 @@ The plugin version is stored once in [pluginInfo.json](pluginInfo.json), display
 
 For each release, update the top-level `version`, commit the release changes, and tag that commit with the corresponding `v`-prefixed version (for example, `v0.1.1`). Push both the commit and tag. Do not tag an older commit while release changes are still uncommitted.
 
+### 0.1.7
+
+- Self-heal a stale `daemon.pid` left by a different user (for example a manual root-run) instead of crashing with an unhandled `PermissionError`.
+
 ### 0.1.6
 
 - Fix a bug where every FPP command (`Insert Playlist Immediate`/`After Current`, etc.) was treated as a failure: FPP replies with plain text, not JSON, and the helper unconditionally tried to JSON-decode every local API response.

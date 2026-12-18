@@ -86,6 +86,28 @@ class DaemonTests(unittest.TestCase):
         text = self.run_loop()
         self.assertIn("started (version %s)" % lights.plugin_version(), text)
 
+    def test_stale_unwritable_pidfile_is_replaced(self):
+        Path(lights.DATADIR).mkdir(parents=True)
+        Path(lights.PIDFILE).write_text("1")
+        opened = []
+        real_open = open
+
+        def fake_open(path, mode="r", *args, **kwargs):
+            if path == lights.PIDFILE and mode == "w" and len(opened) == 0:
+                opened.append(path)
+                raise PermissionError("denied")
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=fake_open):
+            lights.write_pidfile()
+        self.assertEqual(Path(lights.PIDFILE).read_text(), str(os.getpid()))
+
+    def test_pidfile_failure_is_logged_not_raised(self):
+        with mock.patch.object(lights, "write_pidfile", side_effect=OSError("still denied")):
+            text = self.run_loop()
+        self.assertIn("could not create", text)
+        self.assertNotIn("started (version", text)
+
     def test_logging_creates_missing_directory(self):
         lights.setup_logging()
         lights.log.info("startup visible")

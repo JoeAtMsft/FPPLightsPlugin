@@ -372,6 +372,23 @@ class SongRequests:
         log.info("submitted requested song: %s (%s)", req["sequence"], req["requestId"])
 
 
+def write_pidfile():
+    """A stale PID file left by a different user (e.g. a manual root run) is
+    unwritable directly, but removable if this process owns the directory."""
+    try:
+        with open(PIDFILE, "w") as f:
+            f.write(str(os.getpid()))
+        return
+    except OSError as e:
+        log.warning("could not write %s (%s); removing and retrying", PIDFILE, e)
+    try:
+        os.remove(PIDFILE)
+    except OSError:
+        pass
+    with open(PIDFILE, "w") as f:
+        f.write(str(os.getpid()))
+
+
 def already_running():
     try:
         with open(PIDFILE) as f:
@@ -392,8 +409,11 @@ def main():
     os.makedirs(DATADIR, mode=0o700, exist_ok=True)
     if already_running():
         return
-    with open(PIDFILE, "w") as f:
-        f.write(str(os.getpid()))
+    try:
+        write_pidfile()
+    except OSError as e:
+        log.error("could not create %s: %s; check ownership of %s", PIDFILE, e, DATADIR)
+        return
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
     log.info("started (version %s)", plugin_version())
