@@ -1,50 +1,60 @@
-# Playback and streaming integration: plugin 0.1.4
+# Playback and streaming integration: plugin 0.1.5
 
-## Playlist roles: Post-Show and Jukebox
+## Playlist roles: background and request playlists
 
-The intended show has two separate FPP playlists:
+The show uses two FPP playlists, both chosen on the plugin's settings page (defaults `Post-Show` and `Jukebox`, kept for backward compatibility):
 
-| Playlist | Role | Request policy |
+| Role | Setting | Request policy |
 | --- | --- | --- |
-| `Post-Show` | Background playlist containing three songs in its main section, started/scheduled in FPP with repeat enabled. | All three entries are interruptible. Resume the background playlist after a requested song finishes. |
-| `Jukebox` | Catalog of songs visitors may request. These songs do not have to appear in `Post-Show`. | Play only the selected entry once, not the entire catalog. Do not interrupt an active visitor request with another visitor request. |
+| Background | `BackgroundPlaylist` | Every enabled, single-file sequence/media entry currently in this playlist is interruptible. Resume the background playlist after a requested song finishes. |
+| Request catalog | `RequestPlaylist` | Visitors select from this playlist's entries. Play only the selected entry once, not the entire catalog. Do not interrupt an active visitor request with another visitor request. |
 
-The example `Post-Show` sequence filenames are `Here Comes Santa Clause - POST.fseq`, `The Christmas Song - POST.fseq`, and `Jingle Bells - POST.fseq`. The `-POST`/`- POST` suffix identifies the background sequence variants in this installation; media filenames need not have that suffix. Use exact configured playlist names and sequence/media filenames for matching. Do not strip the suffix when identifying playback or assume a background variant is the same sequence as its requestable version. A friendly display label may omit the suffix without changing the underlying identity.
+The plugin reads the configured background playlist's live contents to decide what is interruptible; there is no filename suffix convention. **Only exact (sequence, media) pairs that are currently enabled entries in the background playlist are interruptible**, refreshed from FPP at most every 10 seconds while a request is queued or active. A background song added or removed from the playlist is recognized within that window, not instantly.
 
-FPP owns the repeating background playback. The plugin does not start `Post-Show` automatically, enable repeat, upload files, or discover/publish the `Jukebox` catalog. Configure the FPP schedule/start options and maintain the app's catalog mapping separately. All required sequences and media must already exist on the player.
+FPP owns the repeating background playback. The plugin does not start the background playlist automatically, enable repeat, or upload files. Configure the FPP schedule/start options separately. All required sequences and media must already exist on the player.
 
 ### Intended app-side request flow
 
-1. Offer only enabled, supported song entries from `Jukebox`. Keep a stable app song ID mapped to the exact FPP sequence/media filenames. Do not expose the three `Post-Show` variants merely because they are currently playing. Apply visitor duplicate, cooldown, and availability rules on the backend.
+1. Offer only enabled, supported song entries from the configured request playlist (see **Catalog** below for how to obtain the exact list from the plugin itself, avoiding spelling mismatches). Keep a stable app song ID mapped to the exact FPP sequence/media filenames. Apply visitor duplicate, cooldown, and availability rules on the backend.
 2. Send each accepted selection to the player using the response format below. The plugin queues selections in arrival order, deduplicating by `requestId` for the lifetime of the running helper. A request is always for one song, never a whole playlist.
-3. If the player is playing a sequence in `Post-Show` whose filename ends in `-POST.fseq` or `- POST.fseq` (case-insensitive), the plugin immediately inserts the selected song. For example, `Jingle Bells - POST.fseq` is interrupted by a request for `Candy Cane Lane.fseq`.
-4. If any other song is playing, the plugin uses after-current insertion: finish the current song, then play the requested song. Further requests wait in the plugin's FIFO queue. For example, a request for `Fancy Like Christmas.fseq` never interrupts `Candy Cane Lane.fseq`. The app cannot override this protection with `when: "now"`.
+3. If the player is currently playing an entry that belongs to the background playlist, the plugin immediately inserts the selected song.
+4. If any other song is playing, the plugin uses after-current insertion: finish the current song, then play the requested song. Further requests wait in the plugin's FIFO queue. The app cannot override this protection with `when`; that field is ignored.
 5. The plugin keeps only one FPP insertion pending/playing at a time; it waits for reports confirming that request started and then left playback before dispatching another. This matters because FPP has a single pending-insert slot, not a multi-request FIFO. While paused or stopping, new queued requests are held. If the same song is already playing when requested again, an elapsed-position reset or intervening track change is required before recognizing the requested replay.
-6. After an inserted song finishes, FPP resumes the original playlist. Immediate insertion resumes the paused position where supported; after-current insertion resumes at the next item. Do not assume an interrupted background song is skipped or `Post-Show` restarts from item one. The next queued request is inserted when the previous one is confirmed finished (normally immediately interrupting the resumed background); if there are no requests, the background loop continues. A brief background resumption can occur between requests while reports catch up.
-7. If FPP is idle, the same bounded insertion plays only the selected song once; there is no suspended background playlist to return to. Start/schedule `Post-Show` in FPP first if return to that loop is required. A non-POST song or another playlist is never deliberately interrupted immediately: the first pending request waits for its current item to finish. Manual/scheduled playback changes can affect subsequent ordering and should be coordinated with request operation.
+6. After an inserted song finishes, FPP resumes the original playlist. Immediate insertion resumes the paused position where supported; after-current insertion resumes at the next item. Do not assume an interrupted background song is skipped or the background playlist restarts from item one. The next queued request is inserted when the previous one is confirmed finished (normally immediately interrupting the resumed background); if there are no requests, the background loop continues. A brief background resumption can occur between requests while reports catch up.
+7. If FPP is idle, the same bounded insertion plays only the selected song once; there is no suspended background playlist to return to. Start/schedule the background playlist in FPP first if return to that loop is required. A non-background song or another playlist is never deliberately interrupted immediately: the first pending request waits for its current item to finish. Manual/scheduled playback changes can affect subsequent ordering and should be coordinated with request operation.
 
-Example: `Post-Show: Here Comes Santa Clause - POST` → visitor requests a song from `Jukebox` → background playback is interrupted → the selected song plays once → `Post-Show` resumes. With no requests, the three background songs continue repeating.
+Example: background playlist plays its first song → visitor requests a song from the request playlist → background playback is interrupted → the selected song plays once → the background playlist resumes. With no requests, the background songs continue repeating.
 
 ### Single-song response contract
 
-Plugin 0.1.4 advertises `capabilities: ["singleSongQueueV1"]` in status reports. **Require this capability before enabling this workflow.** Older versions ignore entry selectors and would play the whole named playlist. The status schema remains version 2; the capability identifies the new request protocol separately.
+Plugin 0.1.5 advertises `capabilities: ["singleSongQueueV1"]` in status reports. **Require this capability before enabling this workflow.** Older versions ignore entry selectors and would play the whole named playlist. The status schema remains version 2; the capability identifies the request protocol separately.
 
 Respond to a status POST with an optional `play` object:
 
 | Field | Behavior |
 | --- | --- |
-| `playlist` | Required, exactly `"Jukebox"`. This is the source catalog, NOT a command to play the whole playlist. |
-| `sequence` | Required exact sequence filename, including `.fseq`, uniquely identifying an entry in the main section of `Jukebox`. |
+| `playlist` | Required, must exactly match the currently configured request playlist name. This is the source catalog, NOT a command to play the whole playlist. |
+| `sequence` | Required exact sequence filename, including `.fseq`, uniquely identifying an entry in the main section of that playlist. |
 | `media` | Optional exact media filename. Send it when available to check the sequence/media mapping and disambiguate entries. |
 | `requestId` | Required nonempty string, unique per visitor selection. Repeated delivery of the same ID does not enqueue it again during the current helper run. |
 | `playlistIndex` | Optional positive integer assertion of the current 1-based entry position across lead-in/main/lead-out (including disabled rows). A mismatch is rejected, not silently redirected. Prefer filename matching instead of maintaining indexes. |
 | `when` | No longer controls playback. Ignored if present; the plugin decides immediate versus after-current from current playback and protects active requests. |
 
-For Candy Cane Lane, respond with `{ "play": { "playlist": "Jukebox", "sequence": "Candy Cane Lane.fseq", "media": "Candy Cane Lane.mp3", "requestId": "visitor-request-123" } }`. Substitute the actual uploaded filenames. For Fancy Like Christmas, send its filenames and a new ID, even if Candy Cane Lane is still playing. Return `{}` or `{ "play": null }` when there is no new selection.
+For example, respond with `{ "play": { "playlist": "Jukebox", "sequence": "Candy Cane Lane.fseq", "media": "Candy Cane Lane.mp3", "requestId": "visitor-request-123" } }`, using filenames exactly as returned by the **catalog** (below). Return `{}` or `{ "play": null }` when there is no new selection.
 
-The plugin reads `/api/playlist/Jukebox` before dispatch, resolves the song afresh, and passes the same index as both FPP insertion start and end arguments. For example, item 5 uses `Insert Playlist Immediate` or `Insert Playlist After Current` with arguments `["Jukebox", "5", "5"]`. **Only item 5 plays. There is no whole-playlist fallback and no need for separate single-song playlists.** The plugin never changes the `Jukebox` file to make this happen.
+The plugin reads the configured request playlist before each dispatch, resolves the song afresh, and passes the same index as both FPP insertion start and end arguments. For example, item 5 uses `Insert Playlist Immediate` or `Insert Playlist After Current` with arguments `["Jukebox", "5", "5"]`. **Only item 5 plays. There is no whole-playlist fallback and no need for separate single-song playlists.** The plugin never changes the playlist file to make this happen.
 
-Keep `Jukebox` unshuffled and free of nested playlists/dynamic entries, which can change item positions. Requested entries must be enabled simple sequence or sequence+media entries in its main section, with no prefixes, random file modes, or `playOnce` flag. Missing, ambiguous, disabled, unsupported, or changed mappings are rejected. Avoid editing `Jukebox` between dispatch and playback; FPP can load a deferred insertion later, so concurrent edits cannot be made atomic by the plugin's validation.
+Keep the request playlist unshuffled and free of nested playlists/dynamic entries, which can change item positions. Requested entries must be enabled simple sequence or sequence+media entries in its main section, with no prefixes, random file modes, or `playOnce` flag. Missing, ambiguous, disabled, unsupported, or changed mappings are rejected. Avoid editing the playlist between dispatch and playback; FPP can load a deferred insertion later, so concurrent edits cannot be made atomic by the plugin's validation.
+
+### Catalog: exact song names for the request UI
+
+The plugin can report every selectable song's `sequence`, `media`, `title` (sequence-derived display name), and current `playlistIndex`, taken directly from the configured request playlist — eliminating spelling/extension mismatches between the app and FPP. The plugin never discovers or publishes this on its own; the website must opt in:
+
+1. Reply to a status POST with `"wantCatalog": true` once (or whenever a refresh is wanted, for example after an operator edits the playlist).
+2. The plugin fetches the live playlist (subject to the same 10-second minimum refresh as the background lookup) and includes `"catalog"` — a list of `{ "sequence", "media", "title", "playlistIndex" }` objects — starting with its *next* status report. The field is omitted entirely until the first successful fetch; an empty list after that means the playlist has no selectable songs.
+3. Use `sequence`/`media` from `catalog` verbatim in `play` requests. `title` is the sequence filename without its directory or `.fseq` extension — a reasonable default label, not a styled display name.
+
+Grouping requestable songs by tag (for example "show songs", "movie moments", "opening and closing") and letting an admin set a friendlier display name than the raw filename are **website features, not part of this plugin or repository**. FPP has no concept of song tags or an alternate display name per playlist entry. The website should key its own tag/display-name records by the exact `sequence`/`media` pair from `catalog` (not `title`, which is derived and not guaranteed unique-looking) and degrade gracefully for catalog entries it has not tagged yet, since the plugin does not supply or track that metadata.
 
 ### Queue status, delivery, and recovery
 

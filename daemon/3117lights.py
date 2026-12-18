@@ -29,6 +29,7 @@ MIN_START_GAP_SECONDS = 10
 BACKGROUND_PLAYLIST = "Post-Show"
 REQUEST_PLAYLIST = "Jukebox"
 MAX_QUEUED_REQUESTS = 100
+CATALOG_REFRESH_SECONDS = 10
 
 stop = threading.Event()
 log = logging.getLogger(REPO)
@@ -55,7 +56,8 @@ def setup_logging():
 
 
 def load_settings():
-    cfg = {"Enabled": "0", "SiteUrl": "https://3117lights.com"}
+    cfg = {"Enabled": "0", "SiteUrl": "https://3117lights.com",
+           "BackgroundPlaylist": BACKGROUND_PLAYLIST, "RequestPlaylist": REQUEST_PLAYLIST}
     try:
         with open(CONFIG, encoding="utf-8") as f:
             for line in f:
@@ -79,15 +81,15 @@ def read_secret(path):
         return ""
 
 
-def fpp(method, path, body=None):
+def fpp(method, path, body=None, expect_json=True):
     """Call this player's own API; FPP lets requests from 127.0.0.1 skip the UI password."""
     try:
-        return http(method, FPP + path, body)
+        return http(method, FPP + path, body, expect_json=expect_json)
     except Exception as e:
         raise RuntimeError("local FPP API %s failed: %s" % (path, e)) from e
 
 
-def http(method, url, body=None, headers=None):
+def http(method, url, body=None, headers=None, expect_json=True):
     data = json.dumps(body).encode() if body is not None else None
     hdrs = dict(headers or {})
     if data is not None:
@@ -95,6 +97,8 @@ def http(method, url, body=None, headers=None):
     req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
     with urllib.request.urlopen(req, timeout=10) as r:
         raw = r.read()
+        if not expect_json:
+            return raw.decode("utf-8", "replace")
         return json.loads(raw) if raw else {}
 
 
@@ -210,62 +214,89 @@ def fpp_status():
 
 
 def run_command(name, args):
-    return fpp("POST", "/api/command/" + urllib.parse.quote(name), args)
+    # FPP's command endpoint replies with plain text ("Playlist Inserted", etc.), never JSON.
+    return fpp("POST", "/api/command/" + urllib.parse.quote(name), args, expect_json=False)
+
+
+def fetch_playlist_entries(playlist_name):
+    """Live (index, entry) pairs from a playlist's main section; never cached here."""
+    playlist = fpp("GET", "/api/playlist/" + urllib.parse.quote(playlist_name, safe=""))
+    if not isinstance(playlist, dict) or nonnegative_int(playlist.get("random", 0), -1) != 0:
+        raise ValueError("playlist %r must be an unshuffled playlist" % playlist_name)
+    sections = [playlist.get(key, []) for key in ("leadIn", "mainPlaylist", "leadOut")]
+    if any(not isinstance(section, list) for section in sections):
+        raise ValueError("invalid sections in playlist %r" % playlist_name)
+    entries = [entry for section in sections for entry in section]
+    # FPP expands nested playlists/dynamic entries, changing file-row indexes.
+    if any(not isinstance(entry, dict) or entry.get("type") in ("playlist", "dynamic") for entry in entries):
+        raise ValueError("playlist %r must not contain nested or dynamic entries" % playlist_name)
+    return [(index, entry) for index, entry in enumerate(sections[1], len(sections[0]) + 1)]
+
+
+def valid_request_entry(entry):
+    return (entry.get("type") in ("both", "sequence")
+            and nonnegative_int(entry.get("enabled", 1))
+            and entry.get("fileMode", "single") == "single"
+            and not entry.get("mediaPrefix") and not entry.get("sequencePrefix")
+            and not nonnegative_int(entry.get("playOnce")))
+
+
+def playlist_songs(playlist_name):
+    """Selectable songs for the app's request UI, with exact FPP filenames/titles."""
+    songs = []
+    for index, entry in fetch_playlist_entries(playlist_name):
+        if not valid_request_entry(entry):
+            continue
+        sequence = entry.get("sequenceName") or ""
+        media = entry.get("mediaName") or ""
+        songs.append(dict(playback_names(sequence, media), playlistIndex=index))
+    return songs
+
+
+def background_song_keys(playlist_name):
+    """(sequence, media) pairs for every valid entry in the configured background playlist."""
+    return {(entry.get("sequenceName") or "", entry.get("mediaName") or "")
+            for _, entry in fetch_playlist_entries(playlist_name) if valid_request_entry(entry)}
 
 
 def request_item(req):
     """Resolve exact filenames afresh; never fall back to playing a whole playlist."""
-    playlist = fpp("GET", "/api/playlist/" + urllib.parse.quote(req["playlist"], safe=""))
-    if not isinstance(playlist, dict) or nonnegative_int(playlist.get("random", 0), -1) != 0:
-        raise ValueError("request playlist must be an unshuffled playlist")
-    sections = [playlist.get(key, []) for key in ("leadIn", "mainPlaylist", "leadOut")]
-    if any(not isinstance(section, list) for section in sections):
-        raise ValueError("invalid request playlist sections")
-    entries = [entry for section in sections for entry in section]
-    # FPP expands nested playlists/dynamic entries, changing file-row indexes.
-    if any(not isinstance(entry, dict) or entry.get("type") in ("playlist", "dynamic") for entry in entries):
-        raise ValueError("request playlist must not contain nested or dynamic entries")
-    matches = []
-    for index, entry in enumerate(sections[1], len(sections[0]) + 1):
-        if (entry.get("sequenceName") == req["sequence"]
-                and ("media" not in req or entry.get("mediaName", "") == req["media"])):
-            matches.append((index, entry))
+    entries = fetch_playlist_entries(req["playlist"])
+    matches = [(index, entry) for index, entry in entries
+               if entry.get("sequenceName") == req["sequence"]
+               and ("media" not in req or entry.get("mediaName", "") == req["media"])]
     if not matches:
-        available = sorted({entry.get("sequenceName") for entry in sections[1] if entry.get("sequenceName")})
+        available = sorted({entry.get("sequenceName") for _, entry in entries if entry.get("sequenceName")})
         raise ValueError("no entry for sequence %r (media %r) found in %s; catalog has: %s" %
                           (req["sequence"], req.get("media"), req["playlist"], available[:20]))
     if len(matches) > 1:
         raise ValueError("%d entries for sequence %r (media %r) found in %s; cannot disambiguate" %
                           (len(matches), req["sequence"], req.get("media"), req["playlist"]))
     index, entry = matches[0]
-    if (entry.get("type") not in ("both", "sequence")
-            or not nonnegative_int(entry.get("enabled", 1))
-            or entry.get("fileMode", "single") != "single"
-            or entry.get("mediaPrefix") or entry.get("sequencePrefix")
-            or nonnegative_int(entry.get("playOnce"))):
+    if not valid_request_entry(entry):
         raise ValueError("requested song must be an enabled single sequence/media entry")
     if "playlistIndex" in req and req["playlistIndex"] != index:
         raise ValueError("requested playlist index no longer matches the song")
     return index, entry.get("mediaName") or ""
 
 
-def interruptible(status):
-    sequence = (status.get("sequence") or "").replace("\\", "/").rsplit("/", 1)[-1]
-    return (status.get("status") == "playing" and status.get("playlist") == BACKGROUND_PLAYLIST
-            and bool(re.search(r"-\s*POST\.fseq$", sequence, re.IGNORECASE)))
+def interruptible(status, background_playlist, background_keys):
+    return (status.get("status") == "playing" and status.get("playlist") == background_playlist
+            and (status.get("sequence") or "", status.get("media") or "") in background_keys)
 
 
-def start_request(req, status, item=None):
+def start_request(req, status, background_playlist, background_keys, item=None):
     index, media = request_item(req) if item is None else item
     # Insertion also works while idle and honors the same single-entry range.
-    command = ALLOWED_INSERT[1] if interruptible(status) or not status["playing"] else ALLOWED_INSERT[0]
+    command = (ALLOWED_INSERT[1] if interruptible(status, background_playlist, background_keys) or not status["playing"]
+               else ALLOWED_INSERT[0])
     run_command(command, [req["playlist"], str(index), str(index)])
     return media
 
 
-def check_request(req):
-    if not isinstance(req, dict) or req.get("playlist") != REQUEST_PLAYLIST:
-        raise ValueError("requests must select one song from Jukebox")
+def check_request(req, request_playlist):
+    if not isinstance(req, dict) or req.get("playlist") != request_playlist:
+        raise ValueError("requests must select one song from %r" % request_playlist)
     for key in ("requestId", "sequence"):
         value = req.get(key)
         if not isinstance(value, str) or not re.fullmatch(r"[^\x00-\x1f\x7f]{1,200}", value):
@@ -280,15 +311,17 @@ def check_request(req):
 class SongRequests:
     """One FPP insertion in flight; later selections wait in FIFO order."""
 
-    def __init__(self):
+    def __init__(self, background_playlist=BACKGROUND_PLAYLIST, request_playlist=REQUEST_PLAYLIST):
         self.waiting = deque()
         self.seen = set()
         self.active = None
         self.last_dispatch = None
         self.last_attempt = None
+        self.background_playlist = background_playlist
+        self.request_playlist = request_playlist
 
     def enqueue(self, req):
-        check_request(req)
+        check_request(req, self.request_playlist)
         if req["requestId"] in self.seen:
             return
         if len(self.waiting) >= MAX_QUEUED_REQUESTS:
@@ -301,7 +334,7 @@ class SongRequests:
                 "active": self.active["request"]["requestId"] if self.active else None,
                 "started": bool(self.active and self.active["started"])}
 
-    def advance(self, status):
+    def advance(self, status, background_keys):
         if self.active:
             req = self.active["request"]
             matches = (status["playing"] and status.get("playlist") == req["playlist"]
@@ -335,7 +368,7 @@ class SongRequests:
                           and status.get("media", "") == media),
                    "position": status.get("millisecondsPlayed", 0)}
         self.last_dispatch = now
-        start_request(req, status, (index, media))
+        start_request(req, status, self.background_playlist, background_keys, (index, media))
         log.info("submitted requested song: %s (%s)", req["sequence"], req["requestId"])
 
 
@@ -370,12 +403,16 @@ def main():
     last_state = None
     last_playback = None
     requests = SongRequests()
+    background_cache = {"name": None, "at": 0.0, "keys": frozenset()}
+    catalog_cache = {"name": None, "at": 0.0, "songs": None}
     while not stop.is_set():
         cycle_started = time.monotonic()
         interval = POLL_SECONDS
         cfg = load_settings()
         key = read_key()
         site = cfg["SiteUrl"].rstrip("/")
+        requests.background_playlist = cfg["BackgroundPlaylist"] or BACKGROUND_PLAYLIST
+        requests.request_playlist = cfg["RequestPlaylist"] or REQUEST_PLAYLIST
         if cfg["Enabled"] != "1":
             state = "disabled; enable the connection on the plugin settings page"
         elif not key:
@@ -396,6 +433,8 @@ def main():
             status = fpp_status()
             payload = dict(status)
             payload["requestQueue"] = requests.snapshot()
+            if catalog_cache["songs"] is not None:
+                payload["catalog"] = catalog_cache["songs"]
             if failed:
                 payload["failed"] = failed
             try:
@@ -419,10 +458,30 @@ def main():
                     log.error("could not queue request: %s", e)
                     failed = req.get("requestId") if isinstance(req, dict) else None
                     stop.wait(RETRY_PAUSE_SECONDS)
+            now = None
+            if reply.get("wantCatalog") and (catalog_cache["name"] != requests.request_playlist
+                                              or catalog_cache["at"] == 0.0
+                                              or time.monotonic() - catalog_cache["at"] >= CATALOG_REFRESH_SECONDS):
+                now = time.monotonic()
+                try:
+                    catalog_cache["songs"] = playlist_songs(requests.request_playlist)
+                    catalog_cache["name"] = requests.request_playlist
+                    catalog_cache["at"] = now
+                except Exception as e:
+                    log.error("request playlist %r catalog failed: %s", requests.request_playlist, e)
             try:
                 # The website may have taken seconds to reply; do not interrupt from an old sample.
                 if requests.waiting or requests.active:
-                    requests.advance(fpp_status())
+                    if (background_cache["name"] != requests.background_playlist
+                            or background_cache["at"] == 0.0
+                            or time.monotonic() - background_cache["at"] >= CATALOG_REFRESH_SECONDS):
+                        try:
+                            background_cache["keys"] = background_song_keys(requests.background_playlist)
+                            background_cache["name"] = requests.background_playlist
+                            background_cache["at"] = now if now is not None else time.monotonic()
+                        except Exception as e:
+                            log.error("background playlist %r lookup failed: %s", requests.background_playlist, e)
+                    requests.advance(fpp_status(), background_cache["keys"])
             except Exception as e:
                 log.error("could not submit song%s: %s",
                           "; insertion outcome uncertain, queue held until playback confirms" if requests.active else "", e)

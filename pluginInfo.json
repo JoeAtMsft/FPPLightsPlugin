@@ -1,7 +1,7 @@
 {
 	"repoName": "3117Lights",
 	"name": "3117 Lights",
-	"version": "0.1.4",
+	"version": "0.1.6",
 	"author": "JoeAtMsft",
 	"description": "Connects FPP to 3117lights.com. While enabled it sends the playing song name and position to 3117lights.com, and starts the songs that website visitors request.",
 	"homeURL": "https://github.com/JoeAtMsft/FPPLightsPlugin",
@@ -29,7 +29,7 @@
 			}
 		],
 		"closedCode": false,
-		"other": "Inserts one selected song from Jukebox, interrupting a Post-Show -POST background sequence or waiting for the current song to finish. Later requests are queued. The website key is kept in plugindata, not config."
+		"other": "Inserts one selected song from a configurable visitor-request playlist, interrupting a song currently playing from a configurable background playlist or waiting for the current song to finish. Later requests are queued. The website key is kept in plugindata, not config."
 	},
 	"versions": [
 		{

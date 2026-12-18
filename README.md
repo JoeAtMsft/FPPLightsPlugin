@@ -1,12 +1,13 @@
 # FPPLightsPlugin
 
-FPP plugin that reports playback to the 3117 Lights website and inserts individual visitor-requested songs from `Jukebox`. Requires FPP 10+ and Python 3; no Python packages are needed.
+FPP plugin that reports playback to the 3117 Lights website and inserts individual visitor-requested songs from a configurable playlist. Requires FPP 10+ and Python 3; no Python packages are needed.
 
 ## Setup
 
 1. Install or update the plugin in FPP's Plugin Manager. Installation starts the helper immediately; FPPD startup also starts it.
 2. Open **3117 Lights**, enter the HTTPS website address and the same FPP key configured on the website, enable the connection, and save.
-3. Use **Refresh status and log** after a few seconds. Expect `website accepted playback` with the current playlist, sequence, and title. Reporting targets every 0.5 seconds while enabled and connected; slow requests can increase the interval.
+3. Choose the **background (interruptible) playlist** and the **visitor request playlist** from the dropdowns, populated from FPP's existing playlists. Defaults are `Post-Show` and `Jukebox` for installs upgrading from an earlier release.
+4. Use **Refresh status and log** after a few seconds. Expect `website accepted playback` with the current playlist, sequence, and title. Reporting targets every 0.5 seconds while enabled and connected; slow requests can increase the interval.
 
 The installed folder can be named `3117Lights`, `FPPLightsPlugin`, or another name. Startup resolves the helper relative to the script, not a hard-coded folder. Settings and private data still use the stable `3117Lights` namespace so updates retain configuration.
 
@@ -24,13 +25,14 @@ See [APP-INTEGRATION.md](APP-INTEGRATION.md) for the version 2 status contract, 
 
 ## Background loop and song requests
 
-- Start/schedule `Post-Show` with repeat enabled in FPP. Its three `-POST` sequence variants form the background loop.
-- Put selectable songs in the main section of `Jukebox`; separate single-song playlists are not needed. Keep this catalog unshuffled, with no nested playlists/dynamic entries.
-- A request selects one exact sequence/media entry. Only that song is inserted, never the whole `Jukebox` playlist.
-- A playing `Post-Show` sequence ending in `-POST.fseq` or `- POST.fseq` is interrupted immediately. Any other song finishes before a request plays. Further visitor selections wait in FIFO order and do not interrupt the active request.
+- Start/schedule the configured background playlist with repeat enabled in FPP. Every enabled single sequence/media entry currently in it is treated as interruptible; there is no filename naming convention to follow.
+- Put selectable songs in the main section of the configured request playlist; separate single-song playlists are not needed. Keep this catalog unshuffled, with no nested playlists/dynamic entries.
+- A request selects one exact sequence/media entry. Only that song is inserted, never the whole request playlist.
+- A song currently playing from the background playlist is interrupted immediately. Any other song finishes before a request plays. Further visitor selections wait in FIFO order and do not interrupt the active request.
 - FPP resumes the background after an inserted song finishes; a waiting request can then interrupt that background. With no requests, the loop continues.
+- The website can reply with `"wantCatalog": true` to receive the exact `sequence`/`media`/`title` of every selectable song in a later report, instead of guessing spellings independently.
 
-The website must use the `singleSongQueueV1` capability and request contract in [APP-INTEGRATION.md](APP-INTEGRATION.md). Playlist-only requests are rejected. The helper's queue/deduplication is in memory, not restart-persistent; the app must retain a durable request record and reconcile restarts/errors. These playlist names are currently fixed in the helper, not settings-page options.
+The website must use the `singleSongQueueV1` capability and request contract in [APP-INTEGRATION.md](APP-INTEGRATION.md). Playlist-only requests are rejected. The helper's queue/deduplication is in memory, not restart-persistent; the app must retain a durable request record and reconcile restarts/errors. Song tagging/grouping and friendly display names are website features; the plugin only supplies the canonical sequence/media/title identity.
 
 ## Troubleshooting
 
@@ -47,6 +49,16 @@ The recent-log panel is a snapshot; click **Refresh status and log** to update i
 The plugin version is stored once in [pluginInfo.json](pluginInfo.json), displayed on the settings page, and included in the helper's startup log. FPP still detects updates through Git on `main`; the `versions` array defines FPP compatibility, not plugin release numbers.
 
 For each release, update the top-level `version`, commit the release changes, and tag that commit with the corresponding `v`-prefixed version (for example, `v0.1.1`). Push both the commit and tag. Do not tag an older commit while release changes are still uncommitted.
+
+### 0.1.6
+
+- Fix a bug where every FPP command (`Insert Playlist Immediate`/`After Current`, etc.) was treated as a failure: FPP replies with plain text, not JSON, and the helper unconditionally tried to JSON-decode every local API response.
+
+### 0.1.5
+
+- Make the background and visitor request playlists selectable on the settings page instead of fixed names.
+- Determine interruptible songs by reading the background playlist's actual current entries; drop the `-POST` filename suffix convention.
+- Add an opt-in `catalog` of exact selectable song names/filenames (`wantCatalog` in the website's reply), so the app no longer has to guess spellings.
 
 ### 0.1.4
 

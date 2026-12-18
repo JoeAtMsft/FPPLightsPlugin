@@ -9,18 +9,38 @@ $notice = '';
 $noticeClass = 'alert-success';
 $startHelper = false;
 
+function listPlaylistNames($settings)
+{
+    $names = array();
+    if ($d = @opendir($settings['playlistDirectory'])) {
+        while (($file = readdir($d)) !== false) {
+            if (preg_match('/\.json$/', $file)) {
+                $names[] = preg_replace('/\.json$/', '', $file);
+            }
+        }
+        closedir($d);
+    }
+    sort($names);
+    return $names;
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'start') {
     $startHelper = true;
     $notice = 'Helper start requested.';
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $siteUrl = rtrim(trim($_POST['SiteUrl'] ?? ''), '/');
     $apiKey = trim($_POST['ApiKey'] ?? '');
+    $backgroundPlaylist = trim($_POST['BackgroundPlaylist'] ?? '');
+    $requestPlaylist = trim($_POST['RequestPlaylist'] ?? '');
 
     if (!preg_match('#^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$#', $siteUrl)) {
         $notice = 'Site address must look like https://3117lights.com';
         $noticeClass = 'alert-danger';
     } elseif (isset($_POST['Enabled']) && $apiKey === '' && trim((string) @file_get_contents($keyFile)) === '') {
         $notice = 'Enter an FPP key before enabling the connection.';
+        $noticeClass = 'alert-danger';
+    } elseif ($backgroundPlaylist === '' || $requestPlaylist === '') {
+        $notice = 'Choose both the background and request playlists.';
         $noticeClass = 'alert-danger';
     } else {
         $saveOk = true;
@@ -42,8 +62,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'start
         // Verify persisted values; older FPP releases do not return a save result.
         WriteSettingToFile('SiteUrl', $siteUrl, $repo);
         WriteSettingToFile('Enabled', $saveOk ? $enabledValue : '0', $repo);
+        WriteSettingToFile('BackgroundPlaylist', $backgroundPlaylist, $repo);
+        WriteSettingToFile('RequestPlaylist', $requestPlaylist, $repo);
         $saveOk = $saveOk && ReadSettingFromFile('SiteUrl', $repo) === $siteUrl
-            && ReadSettingFromFile('Enabled', $repo) === $enabledValue;
+            && ReadSettingFromFile('Enabled', $repo) === $enabledValue
+            && ReadSettingFromFile('BackgroundPlaylist', $repo) === $backgroundPlaylist
+            && ReadSettingFromFile('RequestPlaylist', $repo) === $requestPlaylist;
         if ($saveOk) {
             $notice = 'Saved. The helper picks up changes within a few seconds.';
             $startHelper = true;
@@ -71,6 +95,9 @@ if ($startHelper) {
 $enabled = ReadSettingFromFile('Enabled', $repo) === '1';
 $siteUrl = ReadSettingFromFile('SiteUrl', $repo) ?: 'https://3117lights.com';
 $keySaved = trim((string) @file_get_contents($keyFile)) !== '';
+$backgroundPlaylist = ReadSettingFromFile('BackgroundPlaylist', $repo) ?: 'Post-Show';
+$requestPlaylist = ReadSettingFromFile('RequestPlaylist', $repo) ?: 'Jukebox';
+$playlistNames = listPlaylistNames($settings);
 
 $pid = @trim((string) @file_get_contents("$dataDir/daemon.pid"));
 $running = ctype_digit($pid) && (int) $pid > 1
@@ -111,6 +138,38 @@ $refreshUrl = '?plugin=' . rawurlencode(basename(__DIR__)) . '&page=content.php'
             <label class="form-label" for="ApiKey">FPP key <?= $keySaved ? '(saved; leave blank to keep)' : '(required)' ?></label>
             <input class="form-control" type="password" id="ApiKey" name="ApiKey" autocomplete="off">
             <div class="form-text">The same value as FPP_API_KEY on the website.</div>
+        </div>
+        <div class="mb-3">
+            <label class="form-label" for="BackgroundPlaylist">Background (interruptible) playlist</label>
+            <select class="form-select" id="BackgroundPlaylist" name="BackgroundPlaylist">
+                <?php if ($backgroundPlaylist !== '' && !in_array($backgroundPlaylist, $playlistNames, true)) { ?>
+                    <option value="<?= htmlspecialchars($backgroundPlaylist) ?>" selected>
+                        <?= htmlspecialchars($backgroundPlaylist) ?> (not found)
+                    </option>
+                <?php } ?>
+                <?php foreach ($playlistNames as $name) { ?>
+                    <option value="<?= htmlspecialchars($name) ?>" <?= $name === $backgroundPlaylist ? 'selected' : '' ?>>
+                        <?= htmlspecialchars($name) ?>
+                    </option>
+                <?php } ?>
+            </select>
+            <div class="form-text">Songs currently playing from this playlist can be interrupted by a visitor request.</div>
+        </div>
+        <div class="mb-3">
+            <label class="form-label" for="RequestPlaylist">Visitor request playlist</label>
+            <select class="form-select" id="RequestPlaylist" name="RequestPlaylist">
+                <?php if ($requestPlaylist !== '' && !in_array($requestPlaylist, $playlistNames, true)) { ?>
+                    <option value="<?= htmlspecialchars($requestPlaylist) ?>" selected>
+                        <?= htmlspecialchars($requestPlaylist) ?> (not found)
+                    </option>
+                <?php } ?>
+                <?php foreach ($playlistNames as $name) { ?>
+                    <option value="<?= htmlspecialchars($name) ?>" <?= $name === $requestPlaylist ? 'selected' : '' ?>>
+                        <?= htmlspecialchars($name) ?>
+                    </option>
+                <?php } ?>
+            </select>
+            <div class="form-text">Songs visitors may request; the website receives the exact names of its songs.</div>
         </div>
         <button type="submit" class="btn btn-primary">Save</button>
     </form>
