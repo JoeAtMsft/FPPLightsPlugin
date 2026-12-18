@@ -1,4 +1,62 @@
-# Streaming integration: plugin 0.1.3
+# Playback and streaming integration: plugin 0.1.4
+
+## Playlist roles: Post-Show and Jukebox
+
+The intended show has two separate FPP playlists:
+
+| Playlist | Role | Request policy |
+| --- | --- | --- |
+| `Post-Show` | Background playlist containing three songs in its main section, started/scheduled in FPP with repeat enabled. | All three entries are interruptible. Resume the background playlist after a requested song finishes. |
+| `Jukebox` | Catalog of songs visitors may request. These songs do not have to appear in `Post-Show`. | Play only the selected entry once, not the entire catalog. Do not interrupt an active visitor request with another visitor request. |
+
+The example `Post-Show` sequence filenames are `Here Comes Santa Clause - POST.fseq`, `The Christmas Song - POST.fseq`, and `Jingle Bells - POST.fseq`. The `-POST`/`- POST` suffix identifies the background sequence variants in this installation; media filenames need not have that suffix. Use exact configured playlist names and sequence/media filenames for matching. Do not strip the suffix when identifying playback or assume a background variant is the same sequence as its requestable version. A friendly display label may omit the suffix without changing the underlying identity.
+
+FPP owns the repeating background playback. The plugin does not start `Post-Show` automatically, enable repeat, upload files, or discover/publish the `Jukebox` catalog. Configure the FPP schedule/start options and maintain the app's catalog mapping separately. All required sequences and media must already exist on the player.
+
+### Intended app-side request flow
+
+1. Offer only enabled, supported song entries from `Jukebox`. Keep a stable app song ID mapped to the exact FPP sequence/media filenames. Do not expose the three `Post-Show` variants merely because they are currently playing. Apply visitor duplicate, cooldown, and availability rules on the backend.
+2. Send each accepted selection to the player using the response format below. The plugin queues selections in arrival order, deduplicating by `requestId` for the lifetime of the running helper. A request is always for one song, never a whole playlist.
+3. If the player is playing a sequence in `Post-Show` whose filename ends in `-POST.fseq` or `- POST.fseq` (case-insensitive), the plugin immediately inserts the selected song. For example, `Jingle Bells - POST.fseq` is interrupted by a request for `Candy Cane Lane.fseq`.
+4. If any other song is playing, the plugin uses after-current insertion: finish the current song, then play the requested song. Further requests wait in the plugin's FIFO queue. For example, a request for `Fancy Like Christmas.fseq` never interrupts `Candy Cane Lane.fseq`. The app cannot override this protection with `when: "now"`.
+5. The plugin keeps only one FPP insertion pending/playing at a time; it waits for reports confirming that request started and then left playback before dispatching another. This matters because FPP has a single pending-insert slot, not a multi-request FIFO. While paused or stopping, new queued requests are held. If the same song is already playing when requested again, an elapsed-position reset or intervening track change is required before recognizing the requested replay.
+6. After an inserted song finishes, FPP resumes the original playlist. Immediate insertion resumes the paused position where supported; after-current insertion resumes at the next item. Do not assume an interrupted background song is skipped or `Post-Show` restarts from item one. The next queued request is inserted when the previous one is confirmed finished (normally immediately interrupting the resumed background); if there are no requests, the background loop continues. A brief background resumption can occur between requests while reports catch up.
+7. If FPP is idle, the same bounded insertion plays only the selected song once; there is no suspended background playlist to return to. Start/schedule `Post-Show` in FPP first if return to that loop is required. A non-POST song or another playlist is never deliberately interrupted immediately: the first pending request waits for its current item to finish. Manual/scheduled playback changes can affect subsequent ordering and should be coordinated with request operation.
+
+Example: `Post-Show: Here Comes Santa Clause - POST` → visitor requests a song from `Jukebox` → background playback is interrupted → the selected song plays once → `Post-Show` resumes. With no requests, the three background songs continue repeating.
+
+### Single-song response contract
+
+Plugin 0.1.4 advertises `capabilities: ["singleSongQueueV1"]` in status reports. **Require this capability before enabling this workflow.** Older versions ignore entry selectors and would play the whole named playlist. The status schema remains version 2; the capability identifies the new request protocol separately.
+
+Respond to a status POST with an optional `play` object:
+
+| Field | Behavior |
+| --- | --- |
+| `playlist` | Required, exactly `"Jukebox"`. This is the source catalog, NOT a command to play the whole playlist. |
+| `sequence` | Required exact sequence filename, including `.fseq`, uniquely identifying an entry in the main section of `Jukebox`. |
+| `media` | Optional exact media filename. Send it when available to check the sequence/media mapping and disambiguate entries. |
+| `requestId` | Required nonempty string, unique per visitor selection. Repeated delivery of the same ID does not enqueue it again during the current helper run. |
+| `playlistIndex` | Optional positive integer assertion of the current 1-based entry position across lead-in/main/lead-out (including disabled rows). A mismatch is rejected, not silently redirected. Prefer filename matching instead of maintaining indexes. |
+| `when` | No longer controls playback. Ignored if present; the plugin decides immediate versus after-current from current playback and protects active requests. |
+
+For Candy Cane Lane, respond with `{ "play": { "playlist": "Jukebox", "sequence": "Candy Cane Lane.fseq", "media": "Candy Cane Lane.mp3", "requestId": "visitor-request-123" } }`. Substitute the actual uploaded filenames. For Fancy Like Christmas, send its filenames and a new ID, even if Candy Cane Lane is still playing. Return `{}` or `{ "play": null }` when there is no new selection.
+
+The plugin reads `/api/playlist/Jukebox` before dispatch, resolves the song afresh, and passes the same index as both FPP insertion start and end arguments. For example, item 5 uses `Insert Playlist Immediate` or `Insert Playlist After Current` with arguments `["Jukebox", "5", "5"]`. **Only item 5 plays. There is no whole-playlist fallback and no need for separate single-song playlists.** The plugin never changes the `Jukebox` file to make this happen.
+
+Keep `Jukebox` unshuffled and free of nested playlists/dynamic entries, which can change item positions. Requested entries must be enabled simple sequence or sequence+media entries in its main section, with no prefixes, random file modes, or `playOnce` flag. Missing, ambiguous, disabled, unsupported, or changed mappings are rejected. Avoid editing `Jukebox` between dispatch and playback; FPP can load a deferred insertion later, so concurrent edits cannot be made atomic by the plugin's validation.
+
+### Queue status, delivery, and recovery
+
+Every status POST includes `requestQueue` with `queued` (waiting request IDs in FIFO order), `active` (the single submitted request ID, or null), and `started` (whether matching playback has been observed). For example: `{ "queued": ["visitor-request-124"], "active": "visitor-request-123", "started": true }`. This snapshot is taken before that exchange's response is processed; an accepted selection normally appears in a subsequent report. `active` with `started: false` can mean waiting for the current song to finish, waiting for FPP to start, or an uncertain insertion outcome. Do not show it as confirmed now-playing.
+
+Fast visitor selections are queued, not rejected for arriving less than 10 seconds apart. Actual insertion commands remain at least 10 seconds apart; very short songs may leave background playback/a gap before the next request. Up to 100 requests may wait in addition to the active one. The optional `failed` field reports a rejected selection or submission error by request ID. Command errors still cause a 15-second pause; there is no automatic command retry.
+
+The backend should keep a durable record of visitor requests and acknowledge delivery from `requestQueue`, retaining the same ID if an exchange needs redelivery. Queue contents and ID deduplication are **in memory only** and reset when the helper restarts (including plugin updates); do not blindly replay a previously accepted backlog after a restart. Already-submitted FPP playback can outlive the helper. Exactly-once delivery across restarts is not provided. This protocol does not provide queue cancellation, manual skip, or an operator reset endpoint.
+
+A validation failure before submission drops that request and reports `failed`; later requests can proceed. A command/network failure after reserving an insertion keeps that request active to avoid overwriting FPP's pending slot or duplicating a song. Matching playback can reconcile an insertion that actually succeeded. If matching playback is never observed, the queue intentionally stays held: inspect FPP and the helper log, resolve/clear any pending playback, then restart the helper and reconcile the backend backlog before sending more requests. Resending a failed ID during the same helper run does not retry it; use a new ID only after explicitly deciding a fresh attempt is safe.
+
+Use actual `playlist`, `sequence`, and `media` reports to display playback. An accepted HTTP exchange or predicted `next` track is not proof a request started/completed. Missed very short songs, manual seeks/replays, and manual/scheduled changes can make completion ambiguous; the queue deliberately avoids guessing when it has never observed the submitted song start. The plugin does not attach a request-instance ID to FPP playback. Queue advancement also requires successful status exchanges with the website, so connectivity loss holds undispatched requests rather than submitting them offline.
 
 ## Transport and cadence
 

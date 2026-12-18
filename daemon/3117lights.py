@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 
 REPO = "3117Lights"
 MEDIADIR = os.environ.get("MEDIADIR") or "/home/fpp/media"
@@ -25,7 +26,9 @@ POLL_SECONDS = 0.5
 ERROR_POLL_SECONDS = 3
 RETRY_PAUSE_SECONDS = 15
 MIN_START_GAP_SECONDS = 10
-last_start = 0.0
+BACKGROUND_PLAYLIST = "Post-Show"
+REQUEST_PLAYLIST = "Jukebox"
+MAX_QUEUED_REQUESTS = 100
 
 stop = threading.Event()
 log = logging.getLogger(REPO)
@@ -187,6 +190,7 @@ def fpp_status():
 
     return {
         "schemaVersion": 2,
+        "capabilities": ["singleSongQueueV1"],
         "playing": st.get("status_name", "idle") != "idle",
         "paused": st.get("status_name") == "paused",
         "status": st.get("status_name", "idle"),
@@ -209,23 +213,125 @@ def run_command(name, args):
     return fpp("POST", "/api/command/" + urllib.parse.quote(name), args)
 
 
-def start_request(req, playing):
-    playlist = req["playlist"]
-    if not playing:
-        run_command("Start Playlist", [playlist])
-        return
-    # The website decides: "now" pauses the current song, "after" waits for it to end.
-    command = ALLOWED_INSERT[1] if req.get("when") == "now" else ALLOWED_INSERT[0]
-    run_command(command, [playlist])
+def request_item(req):
+    """Resolve exact filenames afresh; never fall back to playing a whole playlist."""
+    playlist = fpp("GET", "/api/playlist/" + urllib.parse.quote(req["playlist"], safe=""))
+    if not isinstance(playlist, dict) or nonnegative_int(playlist.get("random", 0), -1) != 0:
+        raise ValueError("request playlist must be an unshuffled playlist")
+    sections = [playlist.get(key, []) for key in ("leadIn", "mainPlaylist", "leadOut")]
+    if any(not isinstance(section, list) for section in sections):
+        raise ValueError("invalid request playlist sections")
+    entries = [entry for section in sections for entry in section]
+    # FPP expands nested playlists/dynamic entries, changing file-row indexes.
+    if any(not isinstance(entry, dict) or entry.get("type") in ("playlist", "dynamic") for entry in entries):
+        raise ValueError("request playlist must not contain nested or dynamic entries")
+    matches = []
+    for index, entry in enumerate(sections[1], len(sections[0]) + 1):
+        if (entry.get("sequenceName") == req["sequence"]
+                and ("media" not in req or entry.get("mediaName", "") == req["media"])):
+            matches.append((index, entry))
+    if len(matches) != 1:
+        raise ValueError("requested song is missing or ambiguous in Jukebox")
+    index, entry = matches[0]
+    if (entry.get("type") not in ("both", "sequence")
+            or not nonnegative_int(entry.get("enabled", 1))
+            or entry.get("fileMode", "single") != "single"
+            or entry.get("mediaPrefix") or entry.get("sequencePrefix")
+            or nonnegative_int(entry.get("playOnce"))):
+        raise ValueError("requested song must be an enabled single sequence/media entry")
+    if "playlistIndex" in req and req["playlistIndex"] != index:
+        raise ValueError("requested playlist index no longer matches the song")
+    return index, entry.get("mediaName") or ""
+
+
+def interruptible(status):
+    sequence = (status.get("sequence") or "").replace("\\", "/").rsplit("/", 1)[-1]
+    return (status.get("status") == "playing" and status.get("playlist") == BACKGROUND_PLAYLIST
+            and bool(re.search(r"-\s*POST\.fseq$", sequence, re.IGNORECASE)))
+
+
+def start_request(req, status, item=None):
+    index, media = request_item(req) if item is None else item
+    # Insertion also works while idle and honors the same single-entry range.
+    command = ALLOWED_INSERT[1] if interruptible(status) or not status["playing"] else ALLOWED_INSERT[0]
+    run_command(command, [req["playlist"], str(index), str(index)])
+    return media
 
 
 def check_request(req):
-    # Never act on a malformed or too-frequent instruction, whatever the website sends.
-    global last_start
-    if not re.match(r"^[^\x00-\x1f\x7f]{1,200}$", str(req.get("playlist", ""))) or req.get("when") not in ("now", "after"):
-        raise ValueError("rejected malformed start instruction")
-    if time.time() - last_start < MIN_START_GAP_SECONDS:
-        raise ValueError("rejected: starting songs too quickly")
+    if not isinstance(req, dict) or req.get("playlist") != REQUEST_PLAYLIST:
+        raise ValueError("requests must select one song from Jukebox")
+    for key in ("requestId", "sequence"):
+        value = req.get(key)
+        if not isinstance(value, str) or not re.fullmatch(r"[^\x00-\x1f\x7f]{1,200}", value):
+            raise ValueError("request requires a valid " + key)
+    if "media" in req and (not isinstance(req["media"], str)
+                            or len(req["media"]) > 255 or re.search(r"[\x00-\x1f\x7f]", req["media"])):
+        raise ValueError("invalid requested media filename")
+    if "playlistIndex" in req and (type(req["playlistIndex"]) is not int or req["playlistIndex"] < 1):
+        raise ValueError("playlistIndex must be a positive integer")
+
+
+class SongRequests:
+    """One FPP insertion in flight; later selections wait in FIFO order."""
+
+    def __init__(self):
+        self.waiting = deque()
+        self.seen = set()
+        self.active = None
+        self.last_dispatch = None
+        self.last_attempt = None
+
+    def enqueue(self, req):
+        check_request(req)
+        if req["requestId"] in self.seen:
+            return
+        if len(self.waiting) >= MAX_QUEUED_REQUESTS:
+            raise ValueError("song request queue is full")
+        self.waiting.append(dict(req))
+        self.seen.add(req["requestId"])
+
+    def snapshot(self):
+        return {"queued": [req["requestId"] for req in self.waiting],
+                "active": self.active["request"]["requestId"] if self.active else None,
+                "started": bool(self.active and self.active["started"])}
+
+    def advance(self, status):
+        if self.active:
+            req = self.active["request"]
+            matches = (status["playing"] and status.get("playlist") == req["playlist"]
+                       and status.get("sequence") == req["sequence"]
+                       and status.get("media", "") == self.active["media"])
+            if matches:
+                position = status.get("millisecondsPlayed", 0)
+                if self.active["awaitingReplay"] and position >= self.active["position"]:
+                    self.active["position"] = position
+                    return
+                self.active["awaitingReplay"] = False
+                self.active["started"] = True
+                return
+            if not self.active["started"]:
+                # Never overwrite FPP's single pending-insert slot or guess after a timeout.
+                self.active["awaitingReplay"] = False
+                return
+            self.active = None
+        if not self.waiting or status.get("status") not in ("playing", "idle"):
+            return
+        now = time.monotonic()
+        if self.last_dispatch is not None and now - self.last_dispatch < MIN_START_GAP_SECONDS:
+            return
+        req = self.waiting.popleft()
+        self.last_attempt = req["requestId"]
+        index, media = request_item(req)
+        # Reserve before the network call: an ambiguous failure must not cause another insertion.
+        self.active = {"request": req, "started": False, "media": media,
+                   "awaitingReplay": (status.get("playlist") == req["playlist"]
+                          and status.get("sequence") == req["sequence"]
+                          and status.get("media", "") == media),
+                   "position": status.get("millisecondsPlayed", 0)}
+        self.last_dispatch = now
+        start_request(req, status, (index, media))
+        log.info("submitted requested song: %s (%s)", req["sequence"], req["requestId"])
 
 
 def already_running():
@@ -244,7 +350,6 @@ def already_running():
 
 
 def main():
-    global last_start
     setup_logging()
     os.makedirs(DATADIR, mode=0o700, exist_ok=True)
     if already_running():
@@ -259,6 +364,7 @@ def main():
     last_error = None
     last_state = None
     last_playback = None
+    requests = SongRequests()
     while not stop.is_set():
         cycle_started = time.monotonic()
         interval = POLL_SECONDS
@@ -284,6 +390,7 @@ def main():
         try:
             status = fpp_status()
             payload = dict(status)
+            payload["requestQueue"] = requests.snapshot()
             if failed:
                 payload["failed"] = failed
             try:
@@ -302,14 +409,20 @@ def main():
             req = reply.get("play")
             if req:
                 try:
-                    check_request(req)
-                    start_request(req, status["playing"])
-                    last_start = time.time()
-                    log.info("started requested song (%s): %s", req.get("when"), req["playlist"])
+                    requests.enqueue(req)
                 except Exception as e:
-                    log.error("could not start %s: %s", req.get("playlist"), e)
-                    failed = req.get("requestId")
+                    log.error("could not queue request: %s", e)
+                    failed = req.get("requestId") if isinstance(req, dict) else None
                     stop.wait(RETRY_PAUSE_SECONDS)
+            try:
+                # The website may have taken seconds to reply; do not interrupt from an old sample.
+                if requests.waiting or requests.active:
+                    requests.advance(fpp_status())
+            except Exception as e:
+                log.error("could not submit song%s: %s",
+                          "; insertion outcome uncertain, queue held until playback confirms" if requests.active else "", e)
+                failed = requests.last_attempt
+                stop.wait(RETRY_PAUSE_SECONDS)
         except Exception as e:
             interval = ERROR_POLL_SECONDS
             if str(e) != last_error:

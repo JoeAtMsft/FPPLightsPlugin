@@ -1,6 +1,6 @@
 # FPPLightsPlugin
 
-FPP plugin that reports playback to the 3117 Lights website and starts visitor-requested playlists. Requires FPP 10+ and Python 3; no Python packages are needed.
+FPP plugin that reports playback to the 3117 Lights website and inserts individual visitor-requested songs from `Jukebox`. Requires FPP 10+ and Python 3; no Python packages are needed.
 
 ## Setup
 
@@ -22,6 +22,16 @@ The website should display `title` for **Now Twinkling** and can use `sequence` 
 
 See [APP-INTEGRATION.md](APP-INTEGRATION.md) for the version 2 status contract, millisecond timing, clock synchronization, and advisory next-track preloading.
 
+## Background loop and song requests
+
+- Start/schedule `Post-Show` with repeat enabled in FPP. Its three `-POST` sequence variants form the background loop.
+- Put selectable songs in the main section of `Jukebox`; separate single-song playlists are not needed. Keep this catalog unshuffled, with no nested playlists/dynamic entries.
+- A request selects one exact sequence/media entry. Only that song is inserted, never the whole `Jukebox` playlist.
+- A playing `Post-Show` sequence ending in `-POST.fseq` or `- POST.fseq` is interrupted immediately. Any other song finishes before a request plays. Further visitor selections wait in FIFO order and do not interrupt the active request.
+- FPP resumes the background after an inserted song finishes; a waiting request can then interrupt that background. With no requests, the loop continues.
+
+The website must use the `singleSongQueueV1` capability and request contract in [APP-INTEGRATION.md](APP-INTEGRATION.md). Playlist-only requests are rejected. The helper's queue/deduplication is in memory, not restart-persistent; the app must retain a durable request record and reconcile restarts/errors. These playlist names are currently fixed in the helper, not settings-page options.
+
 ## Troubleshooting
 
 - **Not running:** click **Start helper** (saving settings also attempts to start it). If startup fails, the page displays the failure and the recent log, including Python startup errors. Re-run the plugin update/install if it reports permission errors.
@@ -37,6 +47,14 @@ The recent-log panel is a snapshot; click **Refresh status and log** to update i
 The plugin version is stored once in [pluginInfo.json](pluginInfo.json), displayed on the settings page, and included in the helper's startup log. FPP still detects updates through Git on `main`; the `versions` array defines FPP compatibility, not plugin release numbers.
 
 For each release, update the top-level `version`, commit the release changes, and tag that commit with the corresponding `v`-prefixed version (for example, `v0.1.1`). Push both the commit and tag. Do not tag an older commit while release changes are still uncommitted.
+
+### 0.1.4
+
+- Insert exactly one selected song from `Jukebox`, resolving its sequence/media filenames before dispatch.
+- Interrupt only `Post-Show` POST background sequences; let other songs finish.
+- Queue/deduplicate visitor selections and serialize insertions so pending requests are not overwritten.
+- Advertise `singleSongQueueV1` and report queued/active request IDs for app integration.
+- Replace the old playlist-only request protocol; see the integration contract and restart/recovery limitations.
 
 ### 0.1.3
 
