@@ -230,8 +230,13 @@ def request_item(req):
         if (entry.get("sequenceName") == req["sequence"]
                 and ("media" not in req or entry.get("mediaName", "") == req["media"])):
             matches.append((index, entry))
-    if len(matches) != 1:
-        raise ValueError("requested song is missing or ambiguous in Jukebox")
+    if not matches:
+        available = sorted({entry.get("sequenceName") for entry in sections[1] if entry.get("sequenceName")})
+        raise ValueError("no entry for sequence %r (media %r) found in %s; catalog has: %s" %
+                          (req["sequence"], req.get("media"), req["playlist"], available[:20]))
+    if len(matches) > 1:
+        raise ValueError("%d entries for sequence %r (media %r) found in %s; cannot disambiguate" %
+                          (len(matches), req["sequence"], req.get("media"), req["playlist"]))
     index, entry = matches[0]
     if (entry.get("type") not in ("both", "sequence")
             or not nonnegative_int(entry.get("enabled", 1))
