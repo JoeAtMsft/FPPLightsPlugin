@@ -126,10 +126,145 @@ class DaemonTests(unittest.TestCase):
             "seconds_remaining": "42", "seconds_played": "18",
         }
         with mock.patch.object(lights, "fpp", return_value=status):
-            self.assertEqual(lights.fpp_status(), {
+            mapped = lights.fpp_status()
+            expected = {
                 "playing": True, "playlist": "Show", "sequence": "Carol.fseq",
                 "title": "Carol", "media": "Carol.mp3", "secondsRemaining": 42, "secondsPlayed": 18,
-            })
+            }
+            self.assertEqual({key: mapped[key] for key in expected}, expected)
+
+    def test_precise_timing_and_sample_timestamp(self):
+        with mock.patch.object(lights, "fpp", return_value={
+            "milliseconds_elapsed": "18234", "milliseconds_remaining": "41766",
+        }), mock.patch.object(lights.time, "time_ns", return_value=1700000000000000000), mock.patch.object(
+            lights.time, "monotonic", side_effect=[10, 10.02]
+        ):
+            status = lights.fpp_status()
+        self.assertEqual(status["millisecondsPlayed"], 18234)
+        self.assertEqual(status["millisecondsRemaining"], 41766)
+        self.assertEqual(status["positionPrecisionMs"], 1)
+        self.assertEqual(status["remainingPrecisionMs"], 1)
+        self.assertEqual(status["sampledAtMs"], 1700000000010)
+        self.assertEqual(status["sampleDurationMs"], 20)
+        self.assertEqual(status["reportIntervalMs"], 500)
+        self.assertEqual(status["schemaVersion"], 2)
+
+    def test_coarse_timing_fallback_and_pause(self):
+        with mock.patch.object(lights, "fpp", return_value={
+            "status_name": "paused", "seconds_played": "18", "seconds_remaining": "42",
+            "milliseconds_elapsed": "bad", "milliseconds_remaining": -10,
+        }):
+            status = lights.fpp_status()
+        self.assertEqual(status["millisecondsPlayed"], 18000)
+        self.assertEqual(status["millisecondsRemaining"], 42000)
+        self.assertEqual(status["positionPrecisionMs"], 1000)
+        self.assertEqual(status["remainingPrecisionMs"], 1000)
+        self.assertTrue(status["paused"])
+
+    def upcoming_fixture(self):
+        current = {"type": "both", "sequenceName": "Carol.fseq", "mediaName": "Carol.mp3"}
+        following = {"type": "both", "sequenceName": "Silent Night.fseq", "mediaName": "Silent FM.mp3"}
+        st = {"status_name": "playing", "current_playlist": {"playlist": "Show", "index": "1"},
+              "current_sequence": "Carol.fseq", "current_song": "Carol.mp3"}
+        pl = {"name": "Show", "currentState": "playing", "position": 1,
+              "details": {"mainPlaylist": [current, following]}}
+        return st, pl
+
+    def test_upcoming_track_from_live_player_snapshot(self):
+        st, pl = self.upcoming_fixture()
+        with mock.patch.object(lights, "fpp", return_value={"playlists": [pl]}) as fpp:
+            upcoming = lights.next_track(st)
+        fpp.assert_called_once_with("GET", "/api/player")
+        self.assertEqual(upcoming, {"title": "Silent Night", "sequence": "Silent Night.fseq",
+                                  "media": "Silent FM.mp3", "playlist": "Show",
+                                  "playlistIndex": 2, "estimated": True})
+
+    def test_upcoming_unknown_for_unsafe_or_mismatched_snapshot(self):
+        for case in ("shuffle", "changed", "position", "branch", "dynamic", "prefix", "playOnce", "end"):
+            st, pl = self.upcoming_fixture()
+            if case == "shuffle":
+                pl["details"]["random"] = 1
+            elif case == "changed":
+                pl["name"] = "Different show"
+            elif case == "position":
+                pl["position"] = 2
+            elif case in ("branch", "dynamic"):
+                pl["details"]["mainPlaylist"][1]["type"] = case
+            elif case == "prefix":
+                pl["details"]["mainPlaylist"][1]["mediaPrefix"] = "random"
+            elif case == "playOnce":
+                pl["details"]["mainPlaylist"][1]["playOnce"] = 1
+            else:
+                pl["details"]["mainPlaylist"].pop()
+            with self.subTest(case=case), mock.patch.object(lights, "fpp", return_value={"playlists": [pl]}):
+                self.assertIsNone(lights.next_track(st))
+
+    def test_upcoming_crosses_sections_and_skips_disabled(self):
+        st, pl = self.upcoming_fixture()
+        first, following = pl["details"]["mainPlaylist"]
+        pl["details"] = {"leadIn": [first], "mainPlaylist": [{"type": "pause", "enabled": 0}, following]}
+        with mock.patch.object(lights, "fpp", return_value={"playlists": [pl]}):
+            self.assertEqual(lights.next_track(st)["playlistIndex"], 3)
+
+    def test_upcoming_does_not_guess_at_repeat_boundary(self):
+        st, pl = self.upcoming_fixture()
+        first, following = pl["details"]["mainPlaylist"]
+        pl["repeat"] = 1
+        pl["details"] = {"mainPlaylist": [first], "leadOut": [following]}
+        with mock.patch.object(lights, "fpp", return_value={"playlists": [pl]}):
+            self.assertIsNone(lights.next_track(st))
+
+    def test_optional_upcoming_failure_still_reports_current(self):
+        st, _ = self.upcoming_fixture()
+        with mock.patch.object(lights, "fpp", side_effect=[st, RuntimeError("unsupported")]):
+            status = lights.fpp_status()
+        self.assertEqual(status["title"], "Carol")
+        self.assertIsNone(status["next"])
+
+    def test_reporting_uses_half_second_target_minus_work_time(self):
+        self.configured()
+        stopper = LoopStop(1)
+        with mock.patch.object(lights, "stop", stopper), mock.patch.object(stopper, "wait", wraps=stopper.wait) as wait, mock.patch.object(
+            lights.time, "monotonic", side_effect=[10, 10, 10.02, 10.2]
+        ), mock.patch.object(lights, "http", side_effect=[{}, {}]):
+            self.run_loop_with_stop(stopper)
+        self.assertAlmostEqual(wait.call_args.args[0], 0.3)
+
+    def test_slow_reports_do_not_queue_catchup_bursts(self):
+        self.configured()
+        stopper = LoopStop(1)
+        with mock.patch.object(stopper, "wait", wraps=stopper.wait) as wait, mock.patch.object(
+            lights.time, "monotonic", side_effect=[10, 10, 10.02, 11]
+        ), mock.patch.object(lights, "http", side_effect=[{}, {}]):
+            self.run_loop_with_stop(stopper)
+        self.assertEqual(wait.call_args.args[0], 0.05)
+
+    def test_reporting_error_uses_slower_retry_target(self):
+        self.configured()
+        stopper = LoopStop(1)
+        with mock.patch.object(stopper, "wait", wraps=stopper.wait) as wait, mock.patch.object(
+            lights.time, "monotonic", side_effect=[10, 10, 10.2]
+        ), mock.patch.object(lights, "http", side_effect=urllib.error.URLError("offline")):
+            self.run_loop_with_stop(stopper)
+        self.assertAlmostEqual(wait.call_args.args[0], 2.8)
+
+    def test_reporting_posts_timing_and_upcoming_track(self):
+        self.configured()
+        st, pl = self.upcoming_fixture()
+        st["milliseconds_elapsed"] = 18234
+        with mock.patch.object(lights, "http", side_effect=[st, {"playlists": [pl]}, {}]) as http:
+            self.run_loop()
+        payload = http.call_args.args[2]
+        self.assertEqual(payload["millisecondsPlayed"], 18234)
+        self.assertEqual(payload["schemaVersion"], 2)
+        self.assertEqual(payload["next"]["media"], "Silent FM.mp3")
+        self.assertIsInstance(payload["sampledAtMs"], int)
+
+    def run_loop_with_stop(self, stopper):
+        with mock.patch.object(lights, "stop", stopper), mock.patch.object(lights.signal, "signal"), mock.patch.object(
+            lights, "already_running", return_value=False
+        ):
+            lights.main()
 
     def test_title_prefers_sequence_name_and_preserves_audio(self):
         for sequence in ("Jingle Bells.fseq", "Christmas/Jingle Bells.FSEQ", r"Christmas\Jingle Bells.fseq"):

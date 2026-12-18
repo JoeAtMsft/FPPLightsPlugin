@@ -6,7 +6,7 @@ FPP plugin that reports playback to the 3117 Lights website and starts visitor-r
 
 1. Install or update the plugin in FPP's Plugin Manager. Installation starts the helper immediately; FPPD startup also starts it.
 2. Open **3117 Lights**, enter the HTTPS website address and the same FPP key configured on the website, enable the connection, and save.
-3. Use **Refresh status and log** after a few seconds. Expect `website accepted playback` with the current playlist, sequence, and title. Reporting happens every three seconds while enabled.
+3. Use **Refresh status and log** after a few seconds. Expect `website accepted playback` with the current playlist, sequence, and title. Reporting targets every 0.5 seconds while enabled and connected; slow requests can increase the interval.
 
 The installed folder can be named `3117Lights`, `FPPLightsPlugin`, or another name. Startup resolves the helper relative to the script, not a hard-coded folder. Settings and private data still use the stable `3117Lights` namespace so updates retain configuration.
 
@@ -19,6 +19,8 @@ The status payload reports both sequence and audio/media names:
 - `media`: the original FPP `current_song` audio/media filename, unchanged (for example, `Jingle Bells FM.mp3`).
 
 The website should display `title` for **Now Twinkling** and can use `sequence` or `media` for matching and diagnostics. The title is derived from the sequence filename, not a separately configured website display-name mapping.
+
+See [APP-INTEGRATION.md](APP-INTEGRATION.md) for the version 2 status contract, millisecond timing, clock synchronization, and advisory next-track preloading.
 
 ## Troubleshooting
 
@@ -35,6 +37,13 @@ The recent-log panel is a snapshot; click **Refresh status and log** to update i
 The plugin version is stored once in [pluginInfo.json](pluginInfo.json), displayed on the settings page, and included in the helper's startup log. FPP still detects updates through Git on `main`; the `versions` array defines FPP compatibility, not plugin release numbers.
 
 For each release, update the top-level `version`, commit the release changes, and tag that commit with the corresponding `v`-prefixed version (for example, `v0.1.1`). Push both the commit and tag. Do not tag an older commit while release changes are still uncommitted.
+
+### 0.1.3
+
+- Target playback reports every 0.5 seconds, accounting for reporting work time.
+- Include timestamped millisecond positions, precision indicators, and pause state.
+- Include advisory next-track preload hints from the live FPP playlist when identifiable.
+- Document the app-side synchronization and preload contract.
 
 ### 0.1.2
 

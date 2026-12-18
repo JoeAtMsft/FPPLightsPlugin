@@ -21,7 +21,8 @@ KEYFILE = os.path.join(DATADIR, "apikey")
 PIDFILE = os.path.join(DATADIR, "daemon.pid")
 FPP = "http://127.0.0.1"
 ALLOWED_INSERT = ("Insert Playlist After Current", "Insert Playlist Immediate")
-POLL_SECONDS = 3
+POLL_SECONDS = 0.5
+ERROR_POLL_SECONDS = 3
 RETRY_PAUSE_SECONDS = 15
 MIN_START_GAP_SECONDS = 10
 last_start = 0.0
@@ -94,8 +95,78 @@ def http(method, url, body=None, headers=None):
         return json.loads(raw) if raw else {}
 
 
+def playback_names(sequence, media):
+    title = sequence.replace("\\", "/").rsplit("/", 1)[-1]
+    if title.lower().endswith(".fseq"):
+        title = title[:-5]
+    return {"sequence": sequence, "media": media, "title": title or media}
+
+
+def nonnegative_int(value, default=0):
+    try:
+        number = int(value)
+        return number if number >= 0 else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def next_track(st):
+    """Best-effort preload hint, never a promise about FPP's next action."""
+    current = st.get("current_playlist") or {}
+    index = nonnegative_int(current.get("index"))
+    if st.get("status_name") != "playing" or not current.get("playlist") or not index:
+        return None
+    try:
+        snapshot = fpp("GET", "/api/player")
+        playlists = snapshot.get("playlists", [])
+        if len(playlists) != 1:
+            return None
+        pl = playlists[0]
+        details = pl.get("details") or {}
+        # Do not infer shuffle, branches, dynamic entries, or ambiguous snapshots.
+        if (pl.get("name") != current["playlist"] or pl.get("currentState") != "playing"
+                or nonnegative_int(pl.get("position")) != index
+                or nonnegative_int(details.get("random"))):
+            return None
+        sections = [details.get(key, []) for key in ("leadIn", "mainPlaylist", "leadOut")]
+        if any(not isinstance(section, list) for section in sections):
+            return None
+        entries = [entry for section in sections for entry in section]
+        if not 0 < index <= len(entries):
+            return None
+        entry = entries[index - 1]
+        if (entry.get("type") not in ("both", "sequence", "media")
+                or entry.get("sequenceName", "") != (st.get("current_sequence") or "")
+                or entry.get("mediaName", "") != (st.get("current_song") or "")):
+            return None
+        # At a repeating main-section boundary the next item depends on loop state.
+        main_end = len(sections[0]) + len(sections[1])
+        for offset in range(index, len(entries)):
+            if offset == main_end and nonnegative_int(pl.get("repeat")):
+                return None
+            candidate = entries[offset]
+            if not nonnegative_int(candidate.get("enabled", 1)):
+                continue
+            if (candidate.get("type") not in ("both", "sequence", "media")
+                    or candidate.get("fileMode", "single") != "single"
+                    or candidate.get("mediaPrefix") or candidate.get("sequencePrefix")
+                    or nonnegative_int(candidate.get("playOnce"))):
+                return None
+            names = playback_names(candidate.get("sequenceName") or "", candidate.get("mediaName") or "")
+            if not names["sequence"] and not names["media"]:
+                return None
+            return dict(names, playlist=pl["name"], playlistIndex=offset + 1, estimated=True)
+    except (RuntimeError, AttributeError, TypeError, ValueError, KeyError):
+        # Optional metadata must never prevent a current-playback report.
+        log.debug("next-track metadata unavailable", exc_info=True)
+    return None
+
+
 def fpp_status():
+    started_at = time.time_ns() // 1_000_000
+    started = time.monotonic()
     st = fpp("GET", "/api/fppd/status")
+    duration_ms = max(0, round((time.monotonic() - started) * 1000))
 
     def num(key):
         try:
@@ -105,20 +176,32 @@ def fpp_status():
 
     sequence = st.get("current_sequence") or ""
     media = st.get("current_song") or ""
-    # The media filename can differ from the sequence's public-facing name.
-    # Preserve both raw names, but prefer the sequence for the website title.
-    title = sequence.replace("\\", "/").rsplit("/", 1)[-1]
-    if title.lower().endswith(".fseq"):
-        title = title[:-5]
+    elapsed_ms = nonnegative_int(st.get("milliseconds_elapsed"), -1)
+    precise = elapsed_ms >= 0
+    if not precise:
+        elapsed_ms = max(0, num("seconds_played")) * 1000
+    remaining_ms = nonnegative_int(st.get("milliseconds_remaining"), -1)
+    remaining_precise = remaining_ms >= 0
+    if not remaining_precise:
+        remaining_ms = max(0, num("seconds_remaining")) * 1000
 
     return {
+        "schemaVersion": 2,
         "playing": st.get("status_name", "idle") != "idle",
+        "paused": st.get("status_name") == "paused",
+        "status": st.get("status_name", "idle"),
         "playlist": (st.get("current_playlist") or {}).get("playlist", ""),
-        "sequence": sequence,
-        "media": media,
-        "title": title or media,
+        **playback_names(sequence, media),
         "secondsRemaining": num("seconds_remaining"),
         "secondsPlayed": num("seconds_played"),
+        "millisecondsPlayed": elapsed_ms,
+        "millisecondsRemaining": remaining_ms,
+        "positionPrecisionMs": 1 if precise else 1000,
+        "remainingPrecisionMs": 1 if remaining_precise else 1000,
+        "sampledAtMs": started_at + duration_ms // 2,
+        "sampleDurationMs": duration_ms,
+        "reportIntervalMs": round(POLL_SECONDS * 1000),
+        "next": next_track(st),
     }
 
 
@@ -177,6 +260,8 @@ def main():
     last_state = None
     last_playback = None
     while not stop.is_set():
+        cycle_started = time.monotonic()
+        interval = POLL_SECONDS
         cfg = load_settings()
         key = read_key()
         site = cfg["SiteUrl"].rstrip("/")
@@ -226,10 +311,12 @@ def main():
                     failed = req.get("requestId")
                     stop.wait(RETRY_PAUSE_SECONDS)
         except Exception as e:
+            interval = ERROR_POLL_SECONDS
             if str(e) != last_error:
                 log.error("%s", e)
                 last_error = str(e)
-        stop.wait(POLL_SECONDS)
+        # Subtract work time; never queue catch-up reports after a slow request.
+        stop.wait(max(0.05, interval - (time.monotonic() - cycle_started)))
 
     try:
         os.remove(PIDFILE)
