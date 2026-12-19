@@ -32,6 +32,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'start
     $apiKey = trim($_POST['ApiKey'] ?? '');
     $backgroundPlaylist = trim($_POST['BackgroundPlaylist'] ?? '');
     $requestPlaylist = trim($_POST['RequestPlaylist'] ?? '');
+    $showPlaylist = trim($_POST['ShowPlaylist'] ?? '');
 
     if (!preg_match('#^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$#', $siteUrl)) {
         $notice = 'Site address must look like https://3117lights.com';
@@ -39,8 +40,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'start
     } elseif (isset($_POST['Enabled']) && $apiKey === '' && trim((string) @file_get_contents($keyFile)) === '') {
         $notice = 'Enter an FPP key before enabling the connection.';
         $noticeClass = 'alert-danger';
-    } elseif ($backgroundPlaylist === '' || $requestPlaylist === '') {
-        $notice = 'Choose both the background and request playlists.';
+    } elseif ($backgroundPlaylist === '' || $requestPlaylist === '' || $showPlaylist === '') {
+        $notice = 'Choose the show, background, and request playlists.';
         $noticeClass = 'alert-danger';
     } else {
         $saveOk = true;
@@ -64,10 +65,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'start
         WriteSettingToFile('Enabled', $saveOk ? $enabledValue : '0', $repo);
         WriteSettingToFile('BackgroundPlaylist', $backgroundPlaylist, $repo);
         WriteSettingToFile('RequestPlaylist', $requestPlaylist, $repo);
+        WriteSettingToFile('ShowPlaylist', $showPlaylist, $repo);
         $saveOk = $saveOk && ReadSettingFromFile('SiteUrl', $repo) === $siteUrl
             && ReadSettingFromFile('Enabled', $repo) === $enabledValue
             && ReadSettingFromFile('BackgroundPlaylist', $repo) === $backgroundPlaylist
-            && ReadSettingFromFile('RequestPlaylist', $repo) === $requestPlaylist;
+            && ReadSettingFromFile('RequestPlaylist', $repo) === $requestPlaylist
+            && ReadSettingFromFile('ShowPlaylist', $repo) === $showPlaylist;
         if ($saveOk) {
             $notice = 'Saved. The helper picks up changes within a few seconds.';
             $startHelper = true;
@@ -97,6 +100,7 @@ $siteUrl = ReadSettingFromFile('SiteUrl', $repo) ?: 'https://3117lights.com';
 $keySaved = trim((string) @file_get_contents($keyFile)) !== '';
 $backgroundPlaylist = ReadSettingFromFile('BackgroundPlaylist', $repo) ?: 'Post-Show';
 $requestPlaylist = ReadSettingFromFile('RequestPlaylist', $repo) ?: 'Jukebox';
+$showPlaylist = ReadSettingFromFile('ShowPlaylist', $repo) ?: 'Show';
 $playlistNames = listPlaylistNames($settings);
 
 $pid = @trim((string) @file_get_contents("$dataDir/daemon.pid"));
@@ -138,6 +142,22 @@ $refreshUrl = '?plugin=' . rawurlencode(basename(__DIR__)) . '&page=content.php'
             <label class="form-label" for="ApiKey">FPP key <?= $keySaved ? '(saved; leave blank to keep)' : '(required)' ?></label>
             <input class="form-control" type="password" id="ApiKey" name="ApiKey" autocomplete="off">
             <div class="form-text">The same value as FPP_API_KEY on the website.</div>
+        </div>
+        <div class="mb-3">
+            <label class="form-label" for="ShowPlaylist">Show playlist</label>
+            <select class="form-select" id="ShowPlaylist" name="ShowPlaylist">
+                <?php if ($showPlaylist !== '' && !in_array($showPlaylist, $playlistNames, true)) { ?>
+                    <option value="<?= htmlspecialchars($showPlaylist) ?>" selected>
+                        <?= htmlspecialchars($showPlaylist) ?> (not found)
+                    </option>
+                <?php } ?>
+                <?php foreach ($playlistNames as $name) { ?>
+                    <option value="<?= htmlspecialchars($name) ?>" <?= $name === $showPlaylist ? 'selected' : '' ?>>
+                        <?= htmlspecialchars($name) ?>
+                    </option>
+                <?php } ?>
+            </select>
+            <div class="form-text">The main show's songs; sent to the website so it can list them.</div>
         </div>
         <div class="mb-3">
             <label class="form-label" for="BackgroundPlaylist">Background (interruptible) playlist</label>

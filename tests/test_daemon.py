@@ -373,6 +373,59 @@ class DaemonTests(unittest.TestCase):
             text = self.run_loop()
         self.assertIn("expected a JSON object", text)
 
+    def test_valid_volume_rejects_bool_float_string_and_out_of_range(self):
+        for bad in (True, False, 45.0, "45", -1, 101, None):
+            self.assertIsNone(lights.valid_volume(bad))
+        self.assertEqual(lights.valid_volume(0), 0)
+        self.assertEqual(lights.valid_volume(100), 100)
+        self.assertEqual(lights.valid_volume(45), 45)
+
+    def test_apply_volume_skips_unchanged_value(self):
+        with mock.patch.object(lights, "run_command") as run_command:
+            result = lights.apply_volume(45, 45)
+        run_command.assert_not_called()
+        self.assertEqual(result, 45)
+
+    def test_apply_volume_runs_command_on_change(self):
+        with mock.patch.object(lights, "run_command") as run_command:
+            result = lights.apply_volume(45, 30)
+        run_command.assert_called_once_with(lights.VOLUME_COMMAND, ["45"])
+        self.assertEqual(result, 45)
+
+    def test_website_reply_applies_volume(self):
+        self.configured()
+        status = {"status_name": "idle"}
+        with mock.patch.object(lights, "http", side_effect=[status, {"volume": 45}, "Volume Set"]):
+            text = self.run_loop()
+        self.assertIn("set volume to 45%", text)
+
+    def test_unchanged_volume_is_not_resent(self):
+        self.configured()
+        status = {"status_name": "idle"}
+        with mock.patch.object(lights, "http", side_effect=[
+            status, {"volume": 45}, "Volume Set", status, {"volume": 45},
+        ]):
+            text = self.run_loop(2)
+        self.assertEqual(text.count("set volume to 45%"), 1)
+
+    def test_invalid_volume_is_logged_and_ignored(self):
+        self.configured()
+        status = {"status_name": "idle"}
+        with mock.patch.object(lights, "http", side_effect=[status, {"volume": 150}]):
+            text = self.run_loop()
+        self.assertIn("ignoring invalid volume", text)
+
+    def test_volume_command_failure_is_retried_next_poll(self):
+        self.configured()
+        status = {"status_name": "idle"}
+        with mock.patch.object(lights, "http", side_effect=[
+            status, {"volume": 45}, urllib.error.URLError("offline"), status, {"volume": 45}, "Volume Set",
+        ]):
+            # The failed command adds a retry wait on top of the normal poll wait.
+            text = self.run_loop(3)
+        self.assertIn("could not set volume", text)
+        self.assertEqual(text.count("set volume to 45%"), 1)
+
     def test_unchanged_playback_does_not_spam_log(self):
         self.configured()
         with mock.patch.object(lights, "http", return_value={}):

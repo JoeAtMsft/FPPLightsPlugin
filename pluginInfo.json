@@ -1,21 +1,27 @@
 {
 	"repoName": "3117Lights",
 	"name": "3117 Lights",
-	"version": "0.1.7",
+	"version": "0.1.9",
 	"author": "JoeAtMsft",
-	"description": "Connects FPP to 3117lights.com. While enabled it sends the playing song name and position to 3117lights.com, and starts the songs that website visitors request.",
+	"description": "Connects FPP to 3117lights.com. While enabled it sends the playing song name and position to 3117lights.com, starts the songs that website visitors request, and applies the volume the site admin sets.",
 	"homeURL": "https://github.com/JoeAtMsft/FPPLightsPlugin",
 	"srcURL": "https://github.com/JoeAtMsft/FPPLightsPlugin.git",
 	"bugURL": "https://github.com/JoeAtMsft/FPPLightsPlugin/issues",
 	"allowUpdates": 1,
 	"releaseNotesStyle": "gitHistory",
 	"privacy": {
-		"summary": "Sends the playing song to 3117lights.com and starts songs that website visitors request. Off until you turn it on.",
+		"summary": "Sends the playing song to 3117lights.com, starts songs that website visitors request, and applies the volume the site admin sets. Off until you turn it on.",
 		"sends": [
 			{
 				"to": "3117lights.com",
 				"what": "the playing song name and position",
 				"why": "so the website can show what is playing and keep guests' audio in step",
+				"alwaysOn": false
+			},
+			{
+				"to": "3117lights.com",
+				"what": "the song names in the configured show playlist",
+				"why": "so the website can list the show's songs, only when the website asks for it",
 				"alwaysOn": false
 			}
 		],
@@ -29,7 +35,7 @@
 			}
 		],
 		"closedCode": false,
-		"other": "Inserts one selected song from a configurable visitor-request playlist, interrupting a song currently playing from a configurable background playlist or waiting for the current song to finish. Later requests are queued. The website key is kept in plugindata, not config."
+		"other": "Inserts one selected song from a configurable visitor-request playlist, interrupting a song currently playing from a configurable background playlist or waiting for the current song to finish. Later requests are queued. The website can also set the player's output volume (0-100); the plugin applies it with FPP's Volume Set command and does not report the current volume back. The website key is kept in plugindata, not config."
 	},
 	"versions": [
 		{

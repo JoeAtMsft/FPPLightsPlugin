@@ -22,12 +22,14 @@ KEYFILE = os.path.join(DATADIR, "apikey")
 PIDFILE = os.path.join(DATADIR, "daemon.pid")
 FPP = "http://127.0.0.1"
 ALLOWED_INSERT = ("Insert Playlist After Current", "Insert Playlist Immediate")
+VOLUME_COMMAND = "Volume Set"
 POLL_SECONDS = 0.5
 ERROR_POLL_SECONDS = 3
 RETRY_PAUSE_SECONDS = 15
 MIN_START_GAP_SECONDS = 10
 BACKGROUND_PLAYLIST = "Post-Show"
 REQUEST_PLAYLIST = "Jukebox"
+SHOW_PLAYLIST = "Show"
 MAX_QUEUED_REQUESTS = 100
 CATALOG_REFRESH_SECONDS = 10
 
@@ -57,7 +59,8 @@ def setup_logging():
 
 def load_settings():
     cfg = {"Enabled": "0", "SiteUrl": "https://3117lights.com",
-           "BackgroundPlaylist": BACKGROUND_PLAYLIST, "RequestPlaylist": REQUEST_PLAYLIST}
+           "BackgroundPlaylist": BACKGROUND_PLAYLIST, "RequestPlaylist": REQUEST_PLAYLIST,
+           "ShowPlaylist": SHOW_PLAYLIST}
     try:
         with open(CONFIG, encoding="utf-8") as f:
             for line in f:
@@ -280,6 +283,22 @@ def request_item(req):
     return index, entry.get("mediaName") or ""
 
 
+def valid_volume(value):
+    """A website-set volume must be a plain 0-100 integer percent, not a bool/float."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= 100 else None
+
+
+def apply_volume(volume, last_volume):
+    """Send the admin-set volume to FPP; skip repeats so every poll doesn't resend it."""
+    if volume == last_volume:
+        return last_volume
+    run_command(VOLUME_COMMAND, [str(volume)])
+    log.info("set volume to %d%% (requested by website)", volume)
+    return volume
+
+
 def interruptible(status, background_playlist, background_keys):
     return (status.get("status") == "playing" and status.get("playlist") == background_playlist
             and (status.get("sequence") or "", status.get("media") or "") in background_keys)
@@ -425,6 +444,8 @@ def main():
     requests = SongRequests()
     background_cache = {"name": None, "at": 0.0, "keys": frozenset()}
     catalog_cache = {"name": None, "at": 0.0, "songs": None}
+    show_catalog_cache = {"name": None, "at": 0.0, "songs": None}
+    last_volume = None
     while not stop.is_set():
         cycle_started = time.monotonic()
         interval = POLL_SECONDS
@@ -433,6 +454,7 @@ def main():
         site = cfg["SiteUrl"].rstrip("/")
         requests.background_playlist = cfg["BackgroundPlaylist"] or BACKGROUND_PLAYLIST
         requests.request_playlist = cfg["RequestPlaylist"] or REQUEST_PLAYLIST
+        show_playlist = cfg["ShowPlaylist"] or SHOW_PLAYLIST
         if cfg["Enabled"] != "1":
             state = "disabled; enable the connection on the plugin settings page"
         elif not key:
@@ -455,6 +477,8 @@ def main():
             payload["requestQueue"] = requests.snapshot()
             if catalog_cache["songs"] is not None:
                 payload["catalog"] = catalog_cache["songs"]
+            if show_catalog_cache["songs"] is not None:
+                payload["showCatalog"] = show_catalog_cache["songs"]
             if failed:
                 payload["failed"] = failed
             try:
@@ -478,6 +502,16 @@ def main():
                     log.error("could not queue request: %s", e)
                     failed = req.get("requestId") if isinstance(req, dict) else None
                     stop.wait(RETRY_PAUSE_SECONDS)
+            if "volume" in reply:
+                volume = valid_volume(reply["volume"])
+                if volume is None:
+                    log.error("ignoring invalid volume %r from website", reply["volume"])
+                else:
+                    try:
+                        last_volume = apply_volume(volume, last_volume)
+                    except Exception as e:
+                        log.error("could not set volume: %s", e)
+                        stop.wait(RETRY_PAUSE_SECONDS)
             now = None
             if reply.get("wantCatalog") and (catalog_cache["name"] != requests.request_playlist
                                               or catalog_cache["at"] == 0.0
@@ -489,6 +523,15 @@ def main():
                     catalog_cache["at"] = now
                 except Exception as e:
                     log.error("request playlist %r catalog failed: %s", requests.request_playlist, e)
+            if reply.get("wantShowCatalog") and (show_catalog_cache["name"] != show_playlist
+                                                  or show_catalog_cache["at"] == 0.0
+                                                  or time.monotonic() - show_catalog_cache["at"] >= CATALOG_REFRESH_SECONDS):
+                try:
+                    show_catalog_cache["songs"] = playlist_songs(show_playlist)
+                    show_catalog_cache["name"] = show_playlist
+                    show_catalog_cache["at"] = time.monotonic()
+                except Exception as e:
+                    log.error("show playlist %r catalog failed: %s", show_playlist, e)
             try:
                 # The website may have taken seconds to reply; do not interrupt from an old sample.
                 if requests.waiting or requests.active:

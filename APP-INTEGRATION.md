@@ -1,11 +1,12 @@
-# Playback and streaming integration: plugin 0.1.5
+# Playback and streaming integration: plugin 0.1.9
 
-## Playlist roles: background and request playlists
+## Playlist roles: show, background, and request playlists
 
-The show uses two FPP playlists, both chosen on the plugin's settings page (defaults `Post-Show` and `Jukebox`, kept for backward compatibility):
+The show uses three FPP playlists, all chosen on the plugin's settings page (defaults `Show`, `Post-Show`, and `Jukebox`, the latter two kept for backward compatibility):
 
 | Role | Setting | Request policy |
 | --- | --- | --- |
+| Show | `ShowPlaylist` | The main show's sequence/media entries. Never requested or interrupted by the plugin; reported to the website (as `showCatalog`, opt-in, below) purely for listing. |
 | Background | `BackgroundPlaylist` | Every enabled, single-file sequence/media entry currently in this playlist is interruptible. Resume the background playlist after a requested song finishes. |
 | Request catalog | `RequestPlaylist` | Visitors select from this playlist's entries. Play only the selected entry once, not the entire catalog. Do not interrupt an active visitor request with another visitor request. |
 
@@ -55,6 +56,22 @@ The plugin can report every selectable song's `sequence`, `media`, `title` (sequ
 3. Use `sequence`/`media` from `catalog` verbatim in `play` requests. `title` is the sequence filename without its directory or `.fseq` extension — a reasonable default label, not a styled display name.
 
 Grouping requestable songs by tag (for example "show songs", "movie moments", "opening and closing") and letting an admin set a friendlier display name than the raw filename are **website features, not part of this plugin or repository**. FPP has no concept of song tags or an alternate display name per playlist entry. The website should key its own tag/display-name records by the exact `sequence`/`media` pair from `catalog` (not `title`, which is derived and not guaranteed unique-looking) and degrade gracefully for catalog entries it has not tagged yet, since the plugin does not supply or track that metadata.
+
+### Show catalog: listing the main show's songs
+
+The configured show playlist (`ShowPlaylist`, default `Show`) is never played, requested, or interrupted by the plugin — it exists purely so the website can list the show's songs. Reporting follows the same opt-in contract as the request catalog, with its own field names so the two stay independent:
+
+1. Reply to a status POST with `"wantShowCatalog": true` once (or whenever a refresh is wanted, for example after an operator edits the show playlist).
+2. The plugin fetches the live show playlist (subject to the same 10-second minimum refresh) and includes `"showCatalog"` — a list of `{ "sequence", "media", "title", "playlistIndex" }` objects, same shape as `catalog` — starting with its *next* status report. The field is omitted entirely until the first successful fetch; an empty list after that means the playlist has no selectable songs.
+3. The show playlist is subject to the same requirements as the request playlist: unshuffled, no nested/dynamic entries, enabled simple sequence or sequence+media entries only.
+
+### Volume control
+
+An admin on the website can set the player's output volume the same way requests select a song: reply to a status POST with an optional `volume` field, a plain integer 0-100 (percent). For example `{ "volume": 45 }`. There is no admin-facing UI on the plugin's settings page for this; the website is the only source of a desired volume.
+
+`volume` may be sent alongside `play` in the same reply. A value that is missing, not a plain integer, a boolean, or outside 0-100 is rejected and logged; the previously applied volume is left alone. The plugin runs FPP's `Volume Set` command with the new value only when it differs from the last volume it successfully applied this run — so sending the same `volume` on every status reply (as a simple admin UI naturally would) does not resend the command every 500 ms. That "last applied" value is in memory only and resets on helper restart, so the first reply after a restart is always applied once, even if it repeats what was already set.
+
+If the `Volume Set` command fails (FPP API error, helper offline, etc.), the plugin logs it and does not update its last-applied value, so the same `volume` is retried on the next status exchange. There is no separate acknowledgement field for volume the way `requestQueue`/`failed` acknowledge song requests; the player's actual volume is not read back or reported by this plugin, so the website should treat its own last-sent value as the presumed current one.
 
 ### Queue status, delivery, and recovery
 

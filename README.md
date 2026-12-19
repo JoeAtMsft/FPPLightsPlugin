@@ -1,6 +1,6 @@
 # FPPLightsPlugin
 
-FPP plugin that reports playback to the 3117 Lights website and inserts individual visitor-requested songs from a configurable playlist. Requires FPP 10+ and Python 3; no Python packages are needed.
+FPP plugin that reports playback to the 3117 Lights website and inserts individual visitor-requested songs from a configurable playlist. It can also apply a player volume set by the site admin. Requires FPP 10+ and Python 3; no Python packages are needed.
 
 ## Setup
 
@@ -34,6 +34,12 @@ See [APP-INTEGRATION.md](APP-INTEGRATION.md) for the version 2 status contract, 
 
 The website must use the `singleSongQueueV1` capability and request contract in [APP-INTEGRATION.md](APP-INTEGRATION.md). Playlist-only requests are rejected. The helper's queue/deduplication is in memory, not restart-persistent; the app must retain a durable request record and reconcile restarts/errors. Song tagging/grouping and friendly display names are website features; the plugin only supplies the canonical sequence/media/title identity.
 
+## Volume control
+
+- The website can reply to a status POST with an optional `"volume"` field (an integer 0-100) to set the player's output volume, the same way `"play"` selects a song. There is no volume control on the plugin's own settings page; the site admin is the only source of a desired volume.
+- The plugin only runs FPP's `Volume Set` command when the requested volume differs from the last one it successfully applied, so an admin UI that resends the same value every report does not spam the command.
+- The current volume is not read back or reported to the website; see [APP-INTEGRATION.md](APP-INTEGRATION.md) for the full contract and failure behavior.
+
 ## Troubleshooting
 
 - **Not running:** click **Start helper** (saving settings also attempts to start it). If startup fails, the page displays the failure and the recent log, including Python startup errors. Re-run the plugin update/install if it reports permission errors.
@@ -49,6 +55,14 @@ The recent-log panel is a snapshot; click **Refresh status and log** to update i
 The plugin version is stored once in [pluginInfo.json](pluginInfo.json), displayed on the settings page, and included in the helper's startup log. FPP still detects updates through Git on `main`; the `versions` array defines FPP compatibility, not plugin release numbers.
 
 For each release, update the top-level `version`, commit the release changes, and tag that commit with the corresponding `v`-prefixed version (for example, `v0.1.1`). Push both the commit and tag. Do not tag an older commit while release changes are still uncommitted.
+
+### 0.1.9
+
+- Add a selectable show playlist, reported to the website as an opt-in `showCatalog` (`wantShowCatalog` in the website's reply) for listing only; it is never played, requested, or interrupted by the plugin.
+
+### 0.1.8
+
+- Let the website set the player's output volume by replying with an optional `volume` field (0-100), applied via FPP's `Volume Set` command and debounced against repeats.
 
 ### 0.1.7
 
