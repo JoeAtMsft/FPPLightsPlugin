@@ -38,7 +38,7 @@ The website must use the `singleSongQueueV1` capability and request contract in 
 
 - The website can reply to a status POST with an optional `"volume"` field (an integer 0-100) to set the player's output volume, the same way `"play"` selects a song. There is no volume control on the plugin's own settings page; the site admin is the only source of a desired volume.
 - The plugin only runs FPP's `Volume Set` command when the requested volume differs from the last one it successfully applied, so an admin UI that resends the same value every report does not spam the command.
-- The current volume is not read back or reported to the website; see [APP-INTEGRATION.md](APP-INTEGRATION.md) for the full contract and failure behavior.
+- Every status report includes a `volume` field with FPP's actual current output volume (read from `/api/fppd/status`, no extra API call needed), so the website can confirm a change took effect or notice one made outside the website. See [APP-INTEGRATION.md](APP-INTEGRATION.md) for the full contract and failure behavior.
 
 ## Troubleshooting
 
@@ -55,6 +55,10 @@ The recent-log panel is a snapshot; click **Refresh status and log** to update i
 The plugin version is stored once in [pluginInfo.json](pluginInfo.json), displayed on the settings page, and included in the helper's startup log. FPP still detects updates through Git on `main`; the `versions` array defines FPP compatibility, not plugin release numbers.
 
 For each release, update the top-level `version`, commit the release changes, and tag that commit with the corresponding `v`-prefixed version (for example, `v0.1.1`). Push both the commit and tag. Do not tag an older commit while release changes are still uncommitted.
+
+### 0.1.10
+
+- Report FPP's actual current output volume (`volume`) in every status payload, read for free from the same `/api/fppd/status` call already made each poll, so the website can confirm a `volume` it set has taken effect (or notice a change made outside the website).
 
 ### 0.1.9
 

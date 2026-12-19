@@ -1,4 +1,4 @@
-# Playback and streaming integration: plugin 0.1.9
+# Playback and streaming integration: plugin 0.1.10
 
 ## Playlist roles: show, background, and request playlists
 
@@ -71,7 +71,7 @@ An admin on the website can set the player's output volume the same way requests
 
 `volume` may be sent alongside `play` in the same reply. A value that is missing, not a plain integer, a boolean, or outside 0-100 is rejected and logged; the previously applied volume is left alone. The plugin runs FPP's `Volume Set` command with the new value only when it differs from the last volume it successfully applied this run — so sending the same `volume` on every status reply (as a simple admin UI naturally would) does not resend the command every 500 ms. That "last applied" value is in memory only and resets on helper restart, so the first reply after a restart is always applied once, even if it repeats what was already set.
 
-If the `Volume Set` command fails (FPP API error, helper offline, etc.), the plugin logs it and does not update its last-applied value, so the same `volume` is retried on the next status exchange. There is no separate acknowledgement field for volume the way `requestQueue`/`failed` acknowledge song requests; the player's actual volume is not read back or reported by this plugin, so the website should treat its own last-sent value as the presumed current one.
+If the `Volume Set` command fails (FPP API error, helper offline, etc.), the plugin logs it and does not update its last-applied value, so the same `volume` is retried on the next status exchange. There is no separate acknowledgement field for volume the way `requestQueue`/`failed` acknowledge song requests; instead, every status POST's own payload includes `volume` (see **JSON fields** below) — FPP's actual current output volume, read back for free from the same `/api/fppd/status` call the plugin already makes. Compare that reported value against what was last sent to detect whether a change has taken effect (including one made outside the website, such as a physical control or the FPP UI).
 
 ### Queue status, delivery, and recovery
 
@@ -110,6 +110,7 @@ Existing fields remain: `playing`, `playlist`, `sequence`, `media`, `title`, `se
 | `sampleDurationMs` | integer | Local status request round-trip duration, measured with a monotonic clock. Midpoint timestamp uncertainty is approximately half this duration plus FPP processing effects. |
 | `reportIntervalMs` | integer | Target interval, `500`; not a promise of actual arrival interval. |
 | `next` | object or null | Advisory next entry, described below. Always present; null explicitly clears a previous hint. |
+| `volume` | integer | FPP's actual current output volume, 0-100, read from `/api/fppd/status`. Reflects reality, including a change made outside the website (physical control, FPP's own UI) and whether a `volume` the website just sent has taken effect yet. |
 
 Idle/missing timing defaults to zero. Missing/invalid native millisecond fields fall back to whole seconds. A millisecond field does not imply sample-accurate timing; FPP itself may update its position in frames or other intervals.
 

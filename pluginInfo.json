@@ -1,7 +1,7 @@
 {
 	"repoName": "3117Lights",
 	"name": "3117 Lights",
-	"version": "0.1.9",
+	"version": "0.1.10",
 	"author": "JoeAtMsft",
 	"description": "Connects FPP to 3117lights.com. While enabled it sends the playing song name and position to 3117lights.com, starts the songs that website visitors request, and applies the volume the site admin sets.",
 	"homeURL": "https://github.com/JoeAtMsft/FPPLightsPlugin",
@@ -35,7 +35,7 @@
 			}
 		],
 		"closedCode": false,
-		"other": "Inserts one selected song from a configurable visitor-request playlist, interrupting a song currently playing from a configurable background playlist or waiting for the current song to finish. Later requests are queued. The website can also set the player's output volume (0-100); the plugin applies it with FPP's Volume Set command and does not report the current volume back. The website key is kept in plugindata, not config."
+		"other": "Inserts one selected song from a configurable visitor-request playlist, interrupting a song currently playing from a configurable background playlist or waiting for the current song to finish. Later requests are queued. The website can also set the player's output volume (0-100); the plugin applies it with FPP's Volume Set command and includes FPP's actual current volume in every status report. The website key is kept in plugindata, not config."
 	},
 	"versions": [
 		{

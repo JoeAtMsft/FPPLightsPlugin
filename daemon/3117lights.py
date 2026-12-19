@@ -213,6 +213,7 @@ def fpp_status():
         "sampleDurationMs": duration_ms,
         "reportIntervalMs": round(POLL_SECONDS * 1000),
         "next": next_track(st),
+        "volume": min(100, nonnegative_int(st.get("volume"), 0)),
     }
 
 

@@ -155,6 +155,19 @@ class DaemonTests(unittest.TestCase):
             }
             self.assertEqual({key: mapped[key] for key in expected}, expected)
 
+    def test_status_reports_current_volume_from_fppd(self):
+        with mock.patch.object(lights, "fpp", return_value={"status_name": "idle", "volume": 62}):
+            mapped = lights.fpp_status()
+        self.assertEqual(mapped["volume"], 62)
+
+    def test_status_volume_defaults_and_clamps(self):
+        with mock.patch.object(lights, "fpp", return_value={"status_name": "idle"}):
+            self.assertEqual(lights.fpp_status()["volume"], 0)
+        with mock.patch.object(lights, "fpp", return_value={"status_name": "idle", "volume": 500}):
+            self.assertEqual(lights.fpp_status()["volume"], 100)
+        with mock.patch.object(lights, "fpp", return_value={"status_name": "idle", "volume": -5}):
+            self.assertEqual(lights.fpp_status()["volume"], 0)
+
     def test_precise_timing_and_sample_timestamp(self):
         with mock.patch.object(lights, "fpp", return_value={
             "milliseconds_elapsed": "18234", "milliseconds_remaining": "41766",
