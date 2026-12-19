@@ -1,0 +1,7 @@
+[
+	{
+		"name": "3117 Lights - Reset Request Queue",
+		"script": "reset_queue.sh",
+		"description": "Clears all pending and in-flight 3117 Lights song requests queued from the website."
+	}
+]

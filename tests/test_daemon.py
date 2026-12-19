@@ -39,6 +39,7 @@ class DaemonTests(unittest.TestCase):
             "DATADIR": str(self.data / "data"),
             "LOGDIR": str(self.data / "logs"),
             "PIDFILE": str(self.data / "data" / "daemon.pid"),
+            "RESET_QUEUE_FLAG": str(self.data / "data" / "reset_queue"),
             "CONFIG": str(self.data / "settings"),
             "KEYFILE": str(self.data / "apikey"),
         }.items():
@@ -748,6 +749,24 @@ class SongRequestTests(unittest.TestCase):
             queue.enqueue(self.request)
             with self.assertRaises(ValueError):
                 queue.enqueue(self.second_request())
+        self.assertEqual(queue.snapshot()["queued"], ["request-1"])
+
+    def test_reset_queue_flag_clears_waiting_active_and_dedup_state(self):
+        Path(lights.DATADIR).mkdir(parents=True)
+        Path(lights.RESET_QUEUE_FLAG).touch()
+        queue = lights.SongRequests()
+        queue.enqueue(self.request)
+        queue.advance(self.background, self.background_keys)
+        self.assertTrue(lights.check_reset_queue(queue))
+        self.assertFalse(Path(lights.RESET_QUEUE_FLAG).exists())
+        self.assertEqual(queue.snapshot(), {"queued": [], "active": None, "started": False})
+        queue.enqueue(self.request)  # requestId is no longer seen as a duplicate.
+        self.assertEqual(queue.snapshot()["queued"], ["request-1"])
+
+    def test_no_reset_queue_flag_is_a_noop(self):
+        queue = lights.SongRequests()
+        queue.enqueue(self.request)
+        self.assertFalse(lights.check_reset_queue(queue))
         self.assertEqual(queue.snapshot()["queued"], ["request-1"])
 
 @unittest.skipUnless(os.name == "posix" and Path("/proc/self/cmdline").exists(), "requires Linux and Bash")

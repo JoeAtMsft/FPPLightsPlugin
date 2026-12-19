@@ -20,6 +20,7 @@ CONFIG = os.path.join(MEDIADIR, "config", "plugin." + REPO)
 DATADIR = os.path.join(MEDIADIR, "plugindata", REPO)
 KEYFILE = os.path.join(DATADIR, "apikey")
 PIDFILE = os.path.join(DATADIR, "daemon.pid")
+RESET_QUEUE_FLAG = os.path.join(DATADIR, "reset_queue")
 FPP = "http://127.0.0.1"
 ALLOWED_INSERT = ("Insert Playlist After Current", "Insert Playlist Immediate")
 VOLUME_COMMAND = "Volume Set"
@@ -392,6 +393,20 @@ class SongRequests:
         log.info("submitted requested song: %s (%s)", req["sequence"], req["requestId"])
 
 
+
+def check_reset_queue(requests):
+    """An FPP scheduler/command-triggered sentinel file clears the song request queue."""
+    try:
+        os.remove(RESET_QUEUE_FLAG)
+    except OSError:
+        return False
+    requests.waiting.clear()
+    requests.seen.clear()
+    requests.active = None
+    requests.last_attempt = None
+    return True
+
+
 def write_pidfile():
     """A stale PID file left by a different user (e.g. a manual root run) is
     unwritable directly, but removable if this process owns the directory."""
@@ -450,6 +465,8 @@ def main():
     while not stop.is_set():
         cycle_started = time.monotonic()
         interval = POLL_SECONDS
+        if check_reset_queue(requests):
+            log.info("song request queue reset (scheduler command)")
         cfg = load_settings()
         key = read_key()
         site = cfg["SiteUrl"].rstrip("/")
