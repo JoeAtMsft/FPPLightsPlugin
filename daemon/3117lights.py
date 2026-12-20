@@ -14,6 +14,11 @@ import urllib.request
 import uuid
 from collections import deque
 
+try:
+    import fcntl
+except ImportError:  # non-POSIX dev machines; FPP always has it
+    fcntl = None
+
 REPO = "3117Lights"
 MEDIADIR = os.environ.get("MEDIADIR") or "/home/fpp/media"
 LOGDIR = os.environ.get("LOGDIR") or os.path.join(MEDIADIR, "logs")
@@ -21,6 +26,7 @@ CONFIG = os.path.join(MEDIADIR, "config", "plugin." + REPO)
 DATADIR = os.path.join(MEDIADIR, "plugindata", REPO)
 KEYFILE = os.path.join(DATADIR, "apikey")
 PIDFILE = os.path.join(DATADIR, "daemon.pid")
+LOCKFILE = os.path.join(DATADIR, "daemon.lock")
 RESET_QUEUE_FLAG = os.path.join(DATADIR, "reset_queue")
 FPP = "http://127.0.0.1"
 ALLOWED_INSERT = ("Insert Playlist After Current", "Insert Playlist Immediate")
@@ -475,10 +481,43 @@ def already_running():
         return False
 
 
+_lock_file = None
+
+
+def acquire_instance_lock():
+    """Hold an exclusive flock for the process lifetime; the kernel drops it on any exit,
+    so unlike the PID file it has no stale-file, PID-reuse or check-then-write race."""
+    global _lock_file
+    if fcntl is None:
+        return True
+    f = open(LOCKFILE, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return False
+    _lock_file = f
+    return True
+
+
+def release_instance_lock():
+    global _lock_file
+    if _lock_file is not None:
+        _lock_file.close()
+        _lock_file = None
+
+
 def main():
     setup_logging()
     os.makedirs(DATADIR, mode=0o700, exist_ok=True)
     if already_running():
+        return
+    try:
+        if not acquire_instance_lock():
+            log.info("another helper instance holds %s; exiting", LOCKFILE)
+            return
+    except OSError as e:
+        log.error("could not open %s: %s; check ownership of %s", LOCKFILE, e, DATADIR)
         return
     try:
         write_pidfile()
@@ -616,6 +655,7 @@ def main():
         os.remove(PIDFILE)
     except OSError:
         pass
+    release_instance_lock()
     log.info("stopped")
 
 

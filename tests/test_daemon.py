@@ -39,6 +39,7 @@ class DaemonTests(unittest.TestCase):
             "DATADIR": str(self.data / "data"),
             "LOGDIR": str(self.data / "logs"),
             "PIDFILE": str(self.data / "data" / "daemon.pid"),
+            "LOCKFILE": str(self.data / "data" / "daemon.lock"),
             "RESET_QUEUE_FLAG": str(self.data / "data" / "reset_queue"),
             "CONFIG": str(self.data / "settings"),
             "KEYFILE": str(self.data / "apikey"),
@@ -108,6 +109,17 @@ class DaemonTests(unittest.TestCase):
             text = self.run_loop()
         self.assertIn("could not create", text)
         self.assertNotIn("started (version", text)
+
+    @unittest.skipIf(lights.fcntl is None, "flock requires POSIX")
+    def test_second_instance_cannot_take_lock(self):
+        os.makedirs(lights.DATADIR, exist_ok=True)
+        self.assertTrue(lights.acquire_instance_lock())
+        self.addCleanup(lights.release_instance_lock)
+        with open(lights.LOCKFILE, "a") as other:
+            with self.assertRaises(OSError):
+                lights.fcntl.flock(other, lights.fcntl.LOCK_EX | lights.fcntl.LOCK_NB)
+        lights.release_instance_lock()
+        self.assertTrue(lights.acquire_instance_lock())
 
     def test_logging_creates_missing_directory(self):
         lights.setup_logging()
