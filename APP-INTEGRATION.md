@@ -91,10 +91,10 @@ Only transient `RuntimeError` failures resolving the requested entry **before an
 
 The site stores each dispatch's `sessionId` (from the latest valid snapshot) and the immutable selector (`requestId`, `playlist`, `sequence`, optional `media`/`playlistIndex`). Resending the same payload with the same `requestId` is idempotent: the helper ignores a known ID for the life of its session.
 
-- **Schedule:** if a later valid snapshot in the same session has never acknowledged the ID, resend after 5, 10, then 20 seconds (initial attempt plus three retries), one resend per status exchange at most.
+- **Schedule:** if a later valid snapshot in the same session has never acknowledged the ID, resend after 5, 10, then 20 seconds (initial attempt plus three retries), each delay measured from the previous attempt (cumulative 5s, 15s, 35s), one resend per status exchange at most. The timer only advances on valid same-session snapshots; a site-to-helper outage does not consume retries.
 - **Acknowledgement:** the ID appearing in `queued`, `active`, or `received` stops delivery retries permanently, even if it later disappears from `received`. Receipt is not playback.
 - **Never replay when:** `sessionId` changed (helper restart or queue reset), `requestDeliveryV1`/`sessionId`/`received` is missing or malformed, command history is uncertain (a prior attempt may have been delivered but its reply was lost across a session change), or the ID was acknowledged and then vanished. Reconcile by operator or an explicit new decision instead.
-- **Definitive rejection:** `failed` naming the ID stops retries and marks the request failed.
+- **Definitive rejection:** `failed` naming the ID stops delivery retries. Mark it failed only when a valid queue snapshot excludes the ID from both `queued` and `active` (for example, lookup retries exhausted: the ID is in `received` but no longer queued or active, which is a definitive pre-insertion rejection). If it remains queued/active, or the snapshot is missing/malformed, retain it as uncertain; an insertion may already have succeeded.
 - **Exhaustion:** after the final retry with no acknowledgement or rejection, mark delivery *unconfirmed*. Do not cancel or mark it failed solely because a timer expired; the insertion may have been accepted.
 - **Availability:** intake stays open during retry, lookup backoff, and held playback, subject to normal limits. A held insertion still gates all later playback commands, and an explicit admin pause remains effective.
 
