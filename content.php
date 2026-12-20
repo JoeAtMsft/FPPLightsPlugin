@@ -30,7 +30,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'start
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $siteUrl = rtrim(trim($_POST['SiteUrl'] ?? ''), '/');
     $apiKey = trim($_POST['ApiKey'] ?? '');
-    $backgroundPlaylist = trim($_POST['BackgroundPlaylist'] ?? '');
     $requestPlaylist = trim($_POST['RequestPlaylist'] ?? '');
     $showPlaylist = trim($_POST['ShowPlaylist'] ?? '');
 
@@ -40,8 +39,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'start
     } elseif (isset($_POST['Enabled']) && $apiKey === '' && trim((string) @file_get_contents($keyFile)) === '') {
         $notice = 'Enter an FPP key before enabling the connection.';
         $noticeClass = 'alert-danger';
-    } elseif ($backgroundPlaylist === '' || $requestPlaylist === '' || $showPlaylist === '') {
-        $notice = 'Choose the show, background, and request playlists.';
+    } elseif ($requestPlaylist === '' || $showPlaylist === '') {
+        $notice = 'Choose the show and request playlists.';
         $noticeClass = 'alert-danger';
     } else {
         $saveOk = true;
@@ -63,12 +62,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'start
         // Verify persisted values; older FPP releases do not return a save result.
         WriteSettingToFile('SiteUrl', $siteUrl, $repo);
         WriteSettingToFile('Enabled', $saveOk ? $enabledValue : '0', $repo);
-        WriteSettingToFile('BackgroundPlaylist', $backgroundPlaylist, $repo);
         WriteSettingToFile('RequestPlaylist', $requestPlaylist, $repo);
         WriteSettingToFile('ShowPlaylist', $showPlaylist, $repo);
         $saveOk = $saveOk && ReadSettingFromFile('SiteUrl', $repo) === $siteUrl
             && ReadSettingFromFile('Enabled', $repo) === $enabledValue
-            && ReadSettingFromFile('BackgroundPlaylist', $repo) === $backgroundPlaylist
             && ReadSettingFromFile('RequestPlaylist', $repo) === $requestPlaylist
             && ReadSettingFromFile('ShowPlaylist', $repo) === $showPlaylist;
         if ($saveOk) {
@@ -98,7 +95,6 @@ if ($startHelper) {
 $enabled = ReadSettingFromFile('Enabled', $repo) === '1';
 $siteUrl = ReadSettingFromFile('SiteUrl', $repo) ?: 'https://3117lights.com';
 $keySaved = trim((string) @file_get_contents($keyFile)) !== '';
-$backgroundPlaylist = ReadSettingFromFile('BackgroundPlaylist', $repo) ?: 'Post-Show';
 $requestPlaylist = ReadSettingFromFile('RequestPlaylist', $repo) ?: 'Jukebox';
 $showPlaylist = ReadSettingFromFile('ShowPlaylist', $repo) ?: 'Show';
 $playlistNames = listPlaylistNames($settings);
@@ -160,22 +156,6 @@ $refreshUrl = '?plugin=' . rawurlencode(basename(__DIR__)) . '&page=content.php'
             <div class="form-text">The main show's songs; sent to the website so it can list them.</div>
         </div>
         <div class="mb-3">
-            <label class="form-label" for="BackgroundPlaylist">Background (interruptible) playlist</label>
-            <select class="form-select" id="BackgroundPlaylist" name="BackgroundPlaylist">
-                <?php if ($backgroundPlaylist !== '' && !in_array($backgroundPlaylist, $playlistNames, true)) { ?>
-                    <option value="<?= htmlspecialchars($backgroundPlaylist) ?>" selected>
-                        <?= htmlspecialchars($backgroundPlaylist) ?> (not found)
-                    </option>
-                <?php } ?>
-                <?php foreach ($playlistNames as $name) { ?>
-                    <option value="<?= htmlspecialchars($name) ?>" <?= $name === $backgroundPlaylist ? 'selected' : '' ?>>
-                        <?= htmlspecialchars($name) ?>
-                    </option>
-                <?php } ?>
-            </select>
-            <div class="form-text">Songs currently playing from this playlist can be interrupted by a visitor request.</div>
-        </div>
-        <div class="mb-3">
             <label class="form-label" for="RequestPlaylist">Visitor request playlist</label>
             <select class="form-select" id="RequestPlaylist" name="RequestPlaylist">
                 <?php if ($requestPlaylist !== '' && !in_array($requestPlaylist, $playlistNames, true)) { ?>
@@ -189,7 +169,7 @@ $refreshUrl = '?plugin=' . rawurlencode(basename(__DIR__)) . '&page=content.php'
                     </option>
                 <?php } ?>
             </select>
-            <div class="form-text">Songs visitors may request; the website receives the exact names of its songs.</div>
+            <div class="form-text">Songs visitors may request; the website receives the exact names of its songs. Anything playing that is not in this playlist (intermission/post-show songs) is interrupted by a request.</div>
         </div>
         <button type="submit" class="btn btn-primary">Save</button>
     </form>

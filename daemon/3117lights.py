@@ -35,7 +35,7 @@ POLL_SECONDS = 0.5
 ERROR_POLL_SECONDS = 3
 RETRY_PAUSE_SECONDS = 15
 MIN_START_GAP_SECONDS = 10
-BACKGROUND_PLAYLIST = "Post-Show"
+STUCK_GRACE_SECONDS = 15
 REQUEST_PLAYLIST = "Jukebox"
 SHOW_PLAYLIST = "Show"
 MAX_QUEUED_REQUESTS = 100
@@ -68,8 +68,7 @@ def setup_logging():
 
 def load_settings():
     cfg = {"Enabled": "0", "SiteUrl": "https://3117lights.com",
-           "BackgroundPlaylist": BACKGROUND_PLAYLIST, "RequestPlaylist": REQUEST_PLAYLIST,
-           "ShowPlaylist": SHOW_PLAYLIST}
+           "RequestPlaylist": REQUEST_PLAYLIST, "ShowPlaylist": SHOW_PLAYLIST}
     try:
         with open(CONFIG, encoding="utf-8") as f:
             for line in f:
@@ -266,8 +265,8 @@ def playlist_songs(playlist_name):
     return songs
 
 
-def background_song_keys(playlist_name):
-    """(sequence, media) pairs for every valid entry in the configured background playlist."""
+def request_song_keys(playlist_name):
+    """(sequence, media) pairs for every valid entry in the request playlist."""
     return {(entry.get("sequenceName") or "", entry.get("mediaName") or "")
             for _, entry in fetch_playlist_entries(playlist_name) if valid_request_entry(entry)}
 
@@ -309,15 +308,16 @@ def apply_volume(volume, last_volume):
     return volume
 
 
-def interruptible(status, background_playlist, background_keys):
-    return (status.get("status") == "playing" and status.get("playlist") == background_playlist
-            and (status.get("sequence") or "", status.get("media") or "") in background_keys)
+def interruptible(status, request_keys):
+    # An empty key set means the lookup failed; never treat everything as interruptible.
+    return (bool(request_keys) and status.get("status") == "playing"
+            and (status.get("sequence") or "", status.get("media") or "") not in request_keys)
 
 
-def start_request(req, status, background_playlist, background_keys, item=None):
+def start_request(req, status, request_keys, item=None):
     index, media = request_item(req) if item is None else item
     # Insertion also works while idle and honors the same single-entry range.
-    command = (ALLOWED_INSERT[1] if interruptible(status, background_playlist, background_keys) or not status["playing"]
+    command = (ALLOWED_INSERT[1] if interruptible(status, request_keys) or not status["playing"]
                else ALLOWED_INSERT[0])
     run_command(command, [req["playlist"], str(index), str(index)])
     return media
@@ -340,7 +340,7 @@ def check_request(req, request_playlist):
 class SongRequests:
     """One FPP insertion in flight; later selections wait in FIFO order."""
 
-    def __init__(self, background_playlist=BACKGROUND_PLAYLIST, request_playlist=REQUEST_PLAYLIST):
+    def __init__(self, request_playlist=REQUEST_PLAYLIST):
         self.waiting = deque()
         self.seen = set()
         self.session_id = uuid.uuid4().hex
@@ -350,8 +350,30 @@ class SongRequests:
         self.active = None
         self.last_dispatch = None
         self.last_attempt = None
-        self.background_playlist = background_playlist
+        self.last_hold = None
+        self.last_warning = None
         self.request_playlist = request_playlist
+
+    def hold(self, reason):
+        if reason != self.last_hold:
+            log.info("%s", reason)
+            self.last_hold = reason
+
+    def check_stuck(self, status):
+        """Warn once per reason when a dispatched insert should have started by now."""
+        active = self.active
+        song = (status.get("sequence") or "", status.get("media") or "")
+        now = time.monotonic()
+        if not status["playing"]:
+            reason = "FPP is idle" if now - active["at"] > STUCK_GRACE_SECONDS else None
+        elif song != active["song"]:
+            reason = "FPP moved on to %s" % (song[0] or song[1])
+        else:
+            reason = "it is still not playing past its expected start" if now > active["deadline"] else None
+        if reason and reason != self.last_warning:
+            log.warning("requested song %s (%s) never started: %s; queue held, check FPP and reset the queue if needed",
+                        active["request"]["sequence"], active["request"]["requestId"], reason)
+            self.last_warning = reason
 
     def enqueue(self, req):
         check_request(req, self.request_playlist)
@@ -362,6 +384,7 @@ class SongRequests:
         self.waiting.append(dict(req))
         self.seen.add(req["requestId"])
         self.received.append(req["requestId"])
+        log.info("queued song request: %s (%s); %d waiting", req["sequence"], req["requestId"], len(self.waiting))
 
     def snapshot(self):
         return {"queued": [req["requestId"] for req in self.waiting],
@@ -370,7 +393,7 @@ class SongRequests:
             "sessionId": self.session_id, "received": list(self.received),
             "retry": dict(self.retry) if self.retry else None}
 
-    def advance(self, status, background_keys):
+    def advance(self, status, request_keys):
         if self.active:
             req = self.active["request"]
             matches = (status["playing"] and status.get("playlist") == req["playlist"]
@@ -387,12 +410,15 @@ class SongRequests:
             if not self.active["started"]:
                 # Never overwrite FPP's single pending-insert slot or guess after a timeout.
                 self.active["awaitingReplay"] = False
+                self.check_stuck(status)
+                self.hold("holding queue: waiting for requested song %s to start" % req["sequence"])
                 return
             self.active = None
         if not self.waiting or status.get("status") not in ("playing", "idle"):
             return
         now = time.monotonic()
         if self.last_dispatch is not None and now - self.last_dispatch < MIN_START_GAP_SECONDS:
+            self.hold("holding queue: %ds minimum gap between requests" % MIN_START_GAP_SECONDS)
             return
         if self.retry_deadline is not None and now < self.retry_deadline:
             return
@@ -421,14 +447,21 @@ class SongRequests:
         self.retry = None
         self.retry_deadline = None
         # Reserve before the network call: an ambiguous failure must not cause another insertion.
+        immediate = interruptible(status, request_keys) or not status["playing"]
+        remaining = 0 if immediate else nonnegative_int(status.get("millisecondsRemaining")) / 1000
         self.active = {"request": req, "started": False, "media": media,
+                   "at": now, "deadline": now + remaining + STUCK_GRACE_SECONDS,
+                   "song": (status.get("sequence") or "", status.get("media") or ""),
                    "awaitingReplay": (status.get("playlist") == req["playlist"]
                           and status.get("sequence") == req["sequence"]
                           and status.get("media", "") == media),
                    "position": status.get("millisecondsPlayed", 0)}
         self.last_dispatch = now
-        start_request(req, status, self.background_playlist, background_keys, (index, media))
-        log.info("submitted requested song: %s (%s)", req["sequence"], req["requestId"])
+        start_request(req, status, request_keys, (index, media))
+        self.last_hold = None
+        self.last_warning = None
+        log.info("submitted requested song: %s (%s) %s; playing now: %s", req["sequence"], req["requestId"],
+                 "interrupting" if immediate else "after current song", status.get("sequence") or "nothing")
 
 
 
@@ -533,7 +566,7 @@ def main():
     last_state = None
     last_playback = None
     requests = SongRequests()
-    background_cache = {"name": None, "at": 0.0, "keys": frozenset()}
+    request_keys_cache = {"name": None, "at": 0.0, "keys": frozenset()}
     catalog_cache = {"name": None, "at": 0.0, "songs": None}
     show_catalog_cache = {"name": None, "at": 0.0, "songs": None}
     last_volume = None
@@ -545,7 +578,6 @@ def main():
         cfg = load_settings()
         key = read_key()
         site = cfg["SiteUrl"].rstrip("/")
-        requests.background_playlist = cfg["BackgroundPlaylist"] or BACKGROUND_PLAYLIST
         requests.request_playlist = cfg["RequestPlaylist"] or REQUEST_PLAYLIST
         show_playlist = cfg["ShowPlaylist"] or SHOW_PLAYLIST
         if cfg["Enabled"] != "1":
@@ -628,16 +660,16 @@ def main():
             try:
                 # The website may have taken seconds to reply; do not interrupt from an old sample.
                 if requests.waiting or requests.active:
-                    if (background_cache["name"] != requests.background_playlist
-                            or background_cache["at"] == 0.0
-                            or time.monotonic() - background_cache["at"] >= CATALOG_REFRESH_SECONDS):
+                    if (request_keys_cache["name"] != requests.request_playlist
+                            or request_keys_cache["at"] == 0.0
+                            or time.monotonic() - request_keys_cache["at"] >= CATALOG_REFRESH_SECONDS):
                         try:
-                            background_cache["keys"] = background_song_keys(requests.background_playlist)
-                            background_cache["name"] = requests.background_playlist
-                            background_cache["at"] = now if now is not None else time.monotonic()
+                            request_keys_cache["keys"] = request_song_keys(requests.request_playlist)
+                            request_keys_cache["name"] = requests.request_playlist
+                            request_keys_cache["at"] = now if now is not None else time.monotonic()
                         except Exception as e:
-                            log.error("background playlist %r lookup failed: %s", requests.background_playlist, e)
-                    requests.advance(fpp_status(), background_cache["keys"])
+                            log.error("request playlist %r lookup failed: %s", requests.request_playlist, e)
+                    requests.advance(fpp_status(), request_keys_cache["keys"])
             except Exception as e:
                 log.error("could not submit song%s: %s",
                           "; insertion outcome uncertain, queue held until playback confirms" if requests.active else "", e)

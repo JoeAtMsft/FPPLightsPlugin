@@ -513,9 +513,6 @@ class DaemonTests(unittest.TestCase):
         observations = [status for status in observations for _ in range(2)] + [background]
 
         def fake_fpp(method, path):
-            if path == "/api/playlist/Post-Show":
-                return {"mainPlaylist": [{"type": "both", "sequenceName": background["sequence"],
-                                          "mediaName": background["media"]}]}
             return {"mainPlaylist": [candy, fancy]}
 
         with mock.patch.object(lights, "fpp_status", side_effect=observations), mock.patch.object(
@@ -543,9 +540,10 @@ class DaemonTests(unittest.TestCase):
         current = dict(background, playlist="Jukebox", sequence="Candy Cane Lane.fseq", media="Candy Cane Lane.mp3")
         req = {"playlist": "Jukebox", "sequence": "Fancy Like Christmas.fseq", "requestId": "fresh"}
         entry = {"type": "both", "sequenceName": req["sequence"], "mediaName": "Fancy Like Christmas.mp3"}
+        candy = {"type": "both", "sequenceName": "Candy Cane Lane.fseq", "mediaName": "Candy Cane Lane.mp3"}
         with mock.patch.object(lights, "fpp_status", side_effect=[background, current]), mock.patch.object(
             lights, "http", return_value={"play": req}
-        ), mock.patch.object(lights, "fpp", return_value={"mainPlaylist": [entry]}), mock.patch.object(
+        ), mock.patch.object(lights, "fpp", return_value={"mainPlaylist": [entry, candy]}), mock.patch.object(
             lights, "run_command"
         ) as command:
             self.run_loop()
@@ -571,7 +569,7 @@ class DaemonTests(unittest.TestCase):
         ), mock.patch.object(lights, "fpp_status", return_value={
             "playing": False, "status": "idle", "playlist": "", "sequence": "", "media": "", "title": ""
         }), mock.patch.object(
-            lights, "background_song_keys", return_value=set()
+            lights, "request_song_keys", return_value=set()
         ), mock.patch.object(lights, "http", side_effect=reply) as http, mock.patch.object(
             lights, "request_item", side_effect=[RuntimeError("503")] * 4 + [(2, "Fancy.mp3")]
         ) as lookup, mock.patch.object(lights, "run_command") as command, mock.patch.object(
@@ -629,8 +627,8 @@ class SongRequestTests(unittest.TestCase):
         self.background = {"playing": True, "status": "playing", "playlist": "Post-Show",
                            "sequence": "Jingle Bells - POST.fseq", "media": "Jingle Bells FM.mp3",
                            "millisecondsPlayed": 20000}
-        self.background_playlist = "Post-Show"
-        self.background_keys = frozenset({(self.background["sequence"], self.background["media"])})
+        self.request_keys = frozenset({(self.candy["sequenceName"], self.candy["mediaName"]),
+                                       (self.fancy["sequenceName"], self.fancy["mediaName"])})
         self.fpp_patch = mock.patch.object(lights, "fpp", return_value=self.playlist)
         self.fpp = self.fpp_patch.start()
         self.addCleanup(self.fpp_patch.stop)
@@ -651,37 +649,39 @@ class SongRequestTests(unittest.TestCase):
                     media=self.fancy["mediaName"])
 
     def test_background_is_interrupted_with_exact_single_entry_range(self):
-        lights.start_request(self.request, self.background, self.background_playlist, self.background_keys)
+        lights.start_request(self.request, self.background, self.request_keys)
         self.fpp.assert_called_once_with("GET", "/api/playlist/Jukebox")
         self.command.assert_called_once_with("Insert Playlist Immediate", ["Jukebox", "1", "1"])
 
     def test_other_song_waits_even_when_website_says_now(self):
         lights.start_request(dict(self.second_request(), when="now"), self.playing(self.candy),
-                              self.background_playlist, self.background_keys)
+                              self.request_keys)
         self.command.assert_called_once_with("Insert Playlist After Current", ["Jukebox", "2", "2"])
 
     def test_idle_uses_bounded_insertion_not_start_whole_playlist(self):
         lights.start_request(self.request, {"playing": False, "status": "idle"},
-                              self.background_playlist, self.background_keys)
+                              self.request_keys)
         self.command.assert_called_once_with("Insert Playlist Immediate", ["Jukebox", "1", "1"])
 
-    def test_interrupt_requires_exact_background_catalog_membership(self):
-        sequence, media = self.background["sequence"], self.background["media"]
-        for playlist, song_sequence, song_media, status, expected in (
-            ("Post-Show", sequence, media, "playing", True),
-            ("Other", sequence, media, "playing", False),
-            ("Post-Show", "Silent Night.fseq", "Silent Night.mp3", "playing", False),
-            ("Post-Show", sequence, media, "paused", False),
+    def test_interrupt_when_playing_song_is_not_in_request_playlist(self):
+        candy = (self.candy["sequenceName"], self.candy["mediaName"])
+        for playlist, song, status, keys, expected in (
+            ("Post-Show", ("Jingle Bells - POST.fseq", "Jingle Bells FM.mp3"), "playing", self.request_keys, True),
+            ("2026-A", ("Jingle Bells.fseq", "Jingle Bells FM.mp3"), "playing", self.request_keys, True),
+            ("2026-A", candy, "playing", self.request_keys, False),
+            ("Jukebox", candy, "playing", self.request_keys, False),
+            ("Post-Show", ("Jingle Bells - POST.fseq", "Jingle Bells FM.mp3"), "paused", self.request_keys, False),
+            ("Post-Show", ("Jingle Bells - POST.fseq", "Jingle Bells FM.mp3"), "playing", frozenset(), False),
         ):
-            with self.subTest(playlist=playlist, sequence=song_sequence, status=status):
-                current = {"playlist": playlist, "sequence": song_sequence, "media": song_media, "status": status}
-                self.assertEqual(lights.interruptible(current, "Post-Show", self.background_keys), expected)
+            with self.subTest(playlist=playlist, song=song, status=status, keys=len(keys)):
+                current = {"playlist": playlist, "sequence": song[0], "media": song[1], "status": status}
+                self.assertEqual(lights.interruptible(current, keys), expected)
 
     def test_index_includes_lead_in_and_disabled_entries(self):
         self.playlist["leadIn"] = [{"type": "pause"}]
         self.playlist["mainPlaylist"].insert(0, {"type": "pause", "enabled": 0})
         lights.start_request(dict(self.request, playlistIndex=3), self.background,
-                              self.background_playlist, self.background_keys)
+                              self.request_keys)
         self.command.assert_called_once_with("Insert Playlist Immediate", ["Jukebox", "3", "3"])
 
     def test_unsafe_or_changed_selection_never_sends_command(self):
@@ -717,7 +717,7 @@ class SongRequestTests(unittest.TestCase):
                     playlist["mainPlaylist"] = [None]
                 self.fpp.return_value = playlist
                 with self.assertRaises(ValueError):
-                    lights.start_request(req, self.background, self.background_playlist, self.background_keys)
+                    lights.start_request(req, self.background, self.request_keys)
                 self.command.assert_not_called()
 
     def test_malformed_requests_rejected_before_enqueue(self):
@@ -732,24 +732,24 @@ class SongRequestTests(unittest.TestCase):
     def test_fifo_never_interrupts_active_request_or_overwrites_pending_insert(self):
         queue = lights.SongRequests()
         queue.enqueue(self.request)
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.background, self.request_keys)
         queue.enqueue(self.second_request())
         queue.enqueue(self.second_request())
         self.assertEqual(queue.snapshot(), {"queued": ["request-2"], "active": "request-1", "started": False,
                             "sessionId": queue.session_id,
                             "received": ["request-1", "request-2"], "retry": None})
         self.clock.return_value = 120
-        queue.advance(self.background, self.background_keys)  # Delayed FPP start: do not overwrite its pending slot.
+        queue.advance(self.background, self.request_keys)  # Delayed FPP start: do not overwrite its pending slot.
         self.command.assert_called_once()
-        queue.advance(self.playing(self.candy), self.background_keys)
+        queue.advance(self.playing(self.candy), self.request_keys)
         self.assertTrue(queue.snapshot()["started"])
-        queue.advance(self.playing(self.candy), self.background_keys)
+        queue.advance(self.playing(self.candy), self.request_keys)
         self.command.assert_called_once()
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.background, self.request_keys)
         self.assertEqual(self.command.call_args, mock.call("Insert Playlist Immediate", ["Jukebox", "2", "2"]))
         self.assertEqual(queue.snapshot()["active"], "request-2")
-        queue.advance(self.playing(self.fancy), self.background_keys)
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.playing(self.fancy), self.request_keys)
+        queue.advance(self.background, self.request_keys)
         self.assertIsNone(queue.snapshot()["active"])
         queue.enqueue(self.request)  # Completed IDs remain deduplicated for this helper run.
         self.assertEqual(queue.snapshot()["queued"], [])
@@ -757,40 +757,67 @@ class SongRequestTests(unittest.TestCase):
     def test_request_during_unrelated_song_uses_after_and_holds_following_requests(self):
         queue = lights.SongRequests()
         queue.enqueue(self.second_request())
-        queue.advance(self.playing(self.candy), self.background_keys)
+        queue.advance(self.playing(self.candy), self.request_keys)
         self.command.assert_called_once_with("Insert Playlist After Current", ["Jukebox", "2", "2"])
         queue.enqueue(self.request)
         self.clock.return_value = 200
-        queue.advance(self.playing(self.candy), self.background_keys)
+        queue.advance(self.playing(self.candy), self.request_keys)
         self.command.assert_called_once()
 
     def test_replay_does_not_confirm_start_until_position_resets(self):
         queue = lights.SongRequests()
         queue.enqueue(self.request)
         playing = dict(self.playing(self.candy), millisecondsPlayed=20000)
-        queue.advance(playing, self.background_keys)
-        queue.advance(dict(playing, millisecondsPlayed=25000), self.background_keys)
+        queue.advance(playing, self.request_keys)
+        queue.advance(dict(playing, millisecondsPlayed=25000), self.request_keys)
         self.assertFalse(queue.snapshot()["started"])
-        queue.advance(dict(playing, millisecondsPlayed=0), self.background_keys)
+        queue.advance(dict(playing, millisecondsPlayed=0), self.request_keys)
         self.assertTrue(queue.snapshot()["started"])
 
     def test_fast_requests_are_queued_and_dispatch_is_paced(self):
         queue = lights.SongRequests()
         queue.enqueue(self.request)
         queue.enqueue(self.second_request())
-        queue.advance(self.background, self.background_keys)
-        queue.advance(self.playing(self.candy), self.background_keys)
+        queue.advance(self.background, self.request_keys)
+        queue.advance(self.playing(self.candy), self.request_keys)
         self.clock.return_value = 105
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.background, self.request_keys)
         self.command.assert_called_once()
         self.clock.return_value = 110
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.background, self.request_keys)
         self.assertEqual(self.command.call_count, 2)
+
+    def test_stuck_insert_warns_once_per_reason_but_normal_wait_does_not(self):
+        queue = lights.SongRequests()
+        queue.enqueue(self.second_request())
+        # After-current behind a 3 minute song: a long wait is normal.
+        long_song = dict(self.playing(self.candy), millisecondsRemaining=180000)
+        with mock.patch.object(lights.log, "warning") as warning:
+            queue.advance(long_song, self.request_keys)
+            self.clock.return_value = 250
+            queue.advance(long_song, self.request_keys)
+            warning.assert_not_called()
+            self.clock.return_value = 300  # Past remaining time plus grace.
+            queue.advance(long_song, self.request_keys)
+            queue.advance(long_song, self.request_keys)
+            self.assertEqual(warning.call_count, 1)
+            queue.advance({"playing": False, "status": "idle"}, self.request_keys)
+            self.assertEqual(warning.call_count, 2)
+
+    def test_insert_lost_when_another_song_starts_warns(self):
+        queue = lights.SongRequests()
+        queue.enqueue(self.second_request())
+        queue.advance(self.playing(self.candy), self.request_keys)
+        with mock.patch.object(lights.log, "warning") as warning:
+            queue.advance(self.playing(self.candy), self.request_keys)
+            warning.assert_not_called()
+            queue.advance(dict(self.background), self.request_keys)
+            warning.assert_called_once()
 
     def test_paused_playback_holds_waiting_request(self):
         queue = lights.SongRequests()
         queue.enqueue(self.request)
-        queue.advance(dict(self.background, status="paused"), self.background_keys)
+        queue.advance(dict(self.background, status="paused"), self.request_keys)
         self.command.assert_not_called()
 
     def test_ambiguous_command_failure_holds_queue_without_retry(self):
@@ -799,9 +826,9 @@ class SongRequestTests(unittest.TestCase):
         queue.enqueue(self.second_request())
         self.command.side_effect = RuntimeError("timeout")
         with self.assertRaises(RuntimeError):
-            queue.advance(self.background, self.background_keys)
+            queue.advance(self.background, self.request_keys)
         self.clock.return_value = 200
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.background, self.request_keys)
         self.command.assert_called_once()
         self.assertEqual(queue.snapshot()["active"], "request-1")
         self.assertEqual(queue.snapshot()["queued"], ["request-2"])
@@ -813,10 +840,10 @@ class SongRequestTests(unittest.TestCase):
         queue.enqueue(self.request)
         self.command.side_effect = RuntimeError("timeout")
         with self.assertRaises(RuntimeError):
-            queue.advance(self.background, self.background_keys)
-        queue.advance(self.playing(self.candy), self.background_keys)
+            queue.advance(self.background, self.request_keys)
+        queue.advance(self.playing(self.candy), self.request_keys)
         self.assertTrue(queue.snapshot()["started"])
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.background, self.request_keys)
         self.assertIsNone(queue.snapshot()["active"])
 
     def test_invalid_catalog_target_fails_without_blocking_next_selection(self):
@@ -824,12 +851,12 @@ class SongRequestTests(unittest.TestCase):
         queue.enqueue(dict(self.request, sequence="Missing.fseq"))
         queue.enqueue(self.second_request())
         with self.assertRaises(ValueError):
-            queue.advance(self.background, self.background_keys)
+            queue.advance(self.background, self.request_keys)
         self.assertEqual(queue.last_attempt, "request-1")
         self.assertIsNone(queue.active)
         self.assertIsNone(queue.snapshot()["retry"])
         self.command.assert_not_called()
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.background, self.request_keys)
         self.command.assert_called_once_with("Insert Playlist Immediate", ["Jukebox", "2", "2"])
 
     def test_queue_limit_does_not_lose_existing_requests(self):
@@ -852,7 +879,7 @@ class SongRequestTests(unittest.TestCase):
         ) as warning, mock.patch.object(lights.time, "sleep") as sleep:
             for attempt, now, delay in ((1, 100, 10), (2, 110, 20), (3, 130, 40)):
                 self.clock.return_value = now
-                queue.advance(self.background, self.background_keys)
+                queue.advance(self.background, self.request_keys)
                 self.assertEqual(queue.snapshot()["retry"], {
                     "id": "request-1", "attempt": attempt, "maxRetries": 3,
                     "retryAtMs": 1_700_000_000_000 + delay * 1000,
@@ -863,13 +890,13 @@ class SongRequestTests(unittest.TestCase):
                 self.assertIsNone(queue.last_dispatch)
                 queue.enqueue(self.request)  # Redelivery neither duplicates nor resets backoff.
                 self.clock.return_value = now + delay - 0.001
-                queue.advance(self.background, self.background_keys)
+                queue.advance(self.background, self.request_keys)
                 self.assertEqual(self.fpp.call_count, attempt)
             self.assertEqual(warning.call_count, 3)
             sleep.assert_not_called()
         self.clock.return_value = 170
         with self.assertRaisesRegex(RuntimeError, "503"):
-            queue.advance(self.background, self.background_keys)
+            queue.advance(self.background, self.request_keys)
         self.assertEqual(self.fpp.call_count, 4)
         self.assertEqual(queue.last_attempt, "request-1")
         self.assertEqual(queue.snapshot()["queued"], ["request-2"])
@@ -879,7 +906,7 @@ class SongRequestTests(unittest.TestCase):
         queue.enqueue(self.request)  # Exhausted IDs remain seen.
         self.assertEqual(queue.snapshot()["queued"], ["request-2"])
         self.fpp.side_effect = None
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.background, self.request_keys)
         self.command.assert_called_once_with("Insert Playlist Immediate", ["Jukebox", "2", "2"])
 
     def test_success_on_each_retry_clears_state_before_command(self):
@@ -892,7 +919,7 @@ class SongRequestTests(unittest.TestCase):
                 now = 100
                 for delay in (10, 20, 40)[:failures]:
                     self.clock.return_value = now
-                    queue.advance(self.background, self.background_keys)
+                    queue.advance(self.background, self.request_keys)
                     now += delay
                 self.clock.return_value = now
 
@@ -902,10 +929,10 @@ class SongRequestTests(unittest.TestCase):
                     self.assertIsNotNone(queue.active)
 
                 self.command.side_effect = inserted
-                queue.advance(self.background, self.background_keys)
+                queue.advance(self.background, self.request_keys)
                 self.command.assert_called_once()
                 self.assertEqual(queue.snapshot()["queued"], [])
-                queue.advance(self.playing(self.candy), self.background_keys)
+                queue.advance(self.playing(self.candy), self.request_keys)
                 self.assertTrue(queue.snapshot()["started"])
 
     def test_local_http_and_json_lookup_errors_are_transient(self):
@@ -915,7 +942,7 @@ class SongRequestTests(unittest.TestCase):
             with self.subTest(error=type(error).__name__), mock.patch.object(lights, "http", side_effect=error):
                 queue = lights.SongRequests()
                 queue.enqueue(self.request)
-                queue.advance(self.background, self.background_keys)
+                queue.advance(self.background, self.request_keys)
                 self.assertEqual(queue.snapshot()["retry"]["attempt"], 1)
                 self.assertEqual(queue.snapshot()["queued"], ["request-1"])
                 self.command.assert_not_called()
@@ -925,15 +952,15 @@ class SongRequestTests(unittest.TestCase):
         queue.enqueue(self.request)
         queue.enqueue(self.second_request())
         self.fpp.side_effect = [RuntimeError("offline"), {"mainPlaylist": [self.fancy]}, self.playlist]
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.background, self.request_keys)
         self.clock.return_value = 110
         with self.assertRaises(ValueError):
-            queue.advance(self.background, self.background_keys)
+            queue.advance(self.background, self.request_keys)
         self.assertIsNone(queue.retry)
         self.assertIsNone(queue.retry_deadline)
         self.assertIsNone(queue.active)
         self.command.assert_not_called()
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.background, self.request_keys)
         self.command.assert_called_once_with("Insert Playlist Immediate", ["Jukebox", "2", "2"])
 
     def test_snapshot_session_and_bounded_recent_received_preserve_dedup(self):
@@ -957,7 +984,7 @@ class SongRequestTests(unittest.TestCase):
         queue = lights.SongRequests()
         session_id = queue.session_id
         queue.enqueue(self.request)
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.background, self.request_keys)
         queue.enqueue(self.second_request())
         self.assertTrue(lights.check_reset_queue(queue))
         self.assertFalse(Path(lights.RESET_QUEUE_FLAG).exists())
@@ -971,7 +998,7 @@ class SongRequestTests(unittest.TestCase):
         queue = lights.SongRequests()
         queue.enqueue(self.request)
         self.fpp.side_effect = RuntimeError("503")
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.background, self.request_keys)
         session_id = queue.session_id
         with mock.patch.object(lights.os, "remove"):
             self.assertTrue(lights.check_reset_queue(queue))
@@ -983,7 +1010,7 @@ class SongRequestTests(unittest.TestCase):
         self.assertIsNone(queue.snapshot()["retry"])
         queue.enqueue(self.request)
         self.fpp.side_effect = None
-        queue.advance(self.background, self.background_keys)
+        queue.advance(self.background, self.request_keys)
         self.command.assert_called_once()
 
     def test_no_reset_queue_flag_is_a_noop(self):
