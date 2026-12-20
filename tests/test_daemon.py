@@ -184,6 +184,7 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(status["sampleDurationMs"], 20)
         self.assertEqual(status["reportIntervalMs"], 500)
         self.assertEqual(status["schemaVersion"], 2)
+        self.assertEqual(status["capabilities"], ["singleSongQueueV1", "requestDeliveryV1"])
 
     def test_coarse_timing_fallback_and_pause(self):
         with mock.patch.object(lights, "fpp", return_value={
@@ -516,8 +517,12 @@ class DaemonTests(unittest.TestCase):
             mock.call("Insert Playlist Immediate", ["Jukebox", "2", "2"]),
         ])
         reports = [call.args[2]["requestQueue"] for call in http.call_args_list]
-        self.assertEqual(reports[2], {"active": "one", "queued": ["two"], "started": True})
-        self.assertEqual(reports[-1], {"active": None, "queued": [], "started": False})
+        self.assertEqual(reports[2], {"active": "one", "queued": ["two"], "started": True,
+                         "sessionId": reports[0]["sessionId"], "received": ["one", "two"],
+                         "retry": None})
+        self.assertEqual(reports[-1], {"active": None, "queued": [], "started": False,
+                          "sessionId": reports[0]["sessionId"], "received": ["one", "two"],
+                          "retry": None})
 
     def test_request_uses_fresh_playback_after_website_response(self):
         self.configured()
@@ -534,9 +539,74 @@ class DaemonTests(unittest.TestCase):
             self.run_loop()
         command.assert_called_once_with("Insert Playlist After Current", ["Jukebox", "1", "1"])
 
+    def test_lookup_retries_report_metadata_then_failed_id_and_advance_next(self):
+        self.configured()
+        queue = lights.SongRequests()
+        first = {"playlist": "Jukebox", "sequence": "Candy.fseq", "requestId": "one"}
+        second = dict(first, sequence="Fancy.fseq", requestId="two")
+        queue.enqueue(first)
+        queue.enqueue(second)
+        clock = mock.Mock(return_value=100)
+        times = iter((100, 110, 130, 170, 180))
+
+        def reply(*args):
+            clock.return_value = next(times)
+            return {}
+
+        stopper = LoopStop(6)  # Five polls plus the existing terminal-failure pause.
+        with mock.patch.object(lights, "SongRequests", return_value=queue), mock.patch.object(
+            lights.time, "monotonic", clock
+        ), mock.patch.object(lights, "fpp_status", return_value={
+            "playing": False, "status": "idle", "playlist": "", "sequence": "", "media": "", "title": ""
+        }), mock.patch.object(
+            lights, "background_song_keys", return_value=set()
+        ), mock.patch.object(lights, "http", side_effect=reply) as http, mock.patch.object(
+            lights, "request_item", side_effect=[RuntimeError("503")] * 4 + [(2, "Fancy.mp3")]
+        ) as lookup, mock.patch.object(lights, "run_command") as command, mock.patch.object(
+            stopper, "wait", wraps=stopper.wait
+        ) as wait:
+            self.run_loop_with_stop(stopper)
+        reports = [call.args[2] for call in http.call_args_list]
+        self.assertTrue(all(report["requestQueue"]["retry"] for report in reports[1:4]),
+                (reports, self.output.getvalue()))
+        self.assertEqual([report["requestQueue"]["retry"]["attempt"] for report in reports[1:4]], [1, 2, 3])
+        self.assertTrue(all("failed" not in report for report in reports[:4]))
+        self.assertEqual(reports[4]["failed"], "one")
+        self.assertIsNone(reports[4]["requestQueue"]["retry"])
+        self.assertEqual(reports[4]["requestQueue"]["queued"], ["two"])
+        self.assertEqual(lookup.call_count, 5)
+        command.assert_called_once_with("Insert Playlist Immediate", ["Jukebox", "2", "2"])
+        self.assertEqual(sum(call.args[0] == lights.RETRY_PAUSE_SECONDS for call in wait.call_args_list), 1)
+
+    def test_reporting_errors_hold_request_and_retry_state(self):
+        self.configured()
+        for source in ("status", "website"):
+            with self.subTest(source=source):
+                queue = lights.SongRequests()
+                queue.enqueue({"playlist": "Jukebox", "sequence": "Candy.fseq", "requestId": "one"})
+                with mock.patch.object(lights, "request_item", side_effect=RuntimeError("503")):
+                    queue.advance({"playing": False, "status": "idle"}, set())
+                before = queue.snapshot()
+                with mock.patch.object(lights, "SongRequests", return_value=queue), mock.patch.object(
+                    lights, "fpp_status", side_effect=RuntimeError("offline") if source == "status" else None,
+                    return_value={"playing": False, "status": "idle"}
+                ), mock.patch.object(lights, "http", side_effect=RuntimeError("offline")), mock.patch.object(
+                    queue, "advance"
+                ) as advance:
+                    self.run_loop()
+                advance.assert_not_called()
+                self.assertEqual(queue.snapshot(), before)
+
 
 class SongRequestTests(unittest.TestCase):
     def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for name, value in {"DATADIR": self.tmp.name,
+                            "RESET_QUEUE_FLAG": str(Path(self.tmp.name) / "reset_queue")}.items():
+            patcher = mock.patch.object(lights, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.request = {"playlist": "Jukebox", "sequence": "Candy Cane Lane.fseq",
                         "media": "Candy Cane Lane.mp3", "requestId": "request-1"}
         self.candy = {"type": "both", "sequenceName": self.request["sequence"],
@@ -653,7 +723,9 @@ class SongRequestTests(unittest.TestCase):
         queue.advance(self.background, self.background_keys)
         queue.enqueue(self.second_request())
         queue.enqueue(self.second_request())
-        self.assertEqual(queue.snapshot(), {"queued": ["request-2"], "active": "request-1", "started": False})
+        self.assertEqual(queue.snapshot(), {"queued": ["request-2"], "active": "request-1", "started": False,
+                            "sessionId": queue.session_id,
+                            "received": ["request-1", "request-2"], "retry": None})
         self.clock.return_value = 120
         queue.advance(self.background, self.background_keys)  # Delayed FPP start: do not overwrite its pending slot.
         self.command.assert_called_once()
@@ -719,6 +791,10 @@ class SongRequestTests(unittest.TestCase):
         self.clock.return_value = 200
         queue.advance(self.background, self.background_keys)
         self.command.assert_called_once()
+        self.assertEqual(queue.snapshot()["active"], "request-1")
+        self.assertEqual(queue.snapshot()["queued"], ["request-2"])
+        self.assertIsNone(queue.snapshot()["retry"])
+        self.assertIsNone(queue.retry_deadline)
 
     def test_ambiguous_success_can_be_reconciled_from_playback(self):
         queue = lights.SongRequests()
@@ -739,6 +815,7 @@ class SongRequestTests(unittest.TestCase):
             queue.advance(self.background, self.background_keys)
         self.assertEqual(queue.last_attempt, "request-1")
         self.assertIsNone(queue.active)
+        self.assertIsNone(queue.snapshot()["retry"])
         self.command.assert_not_called()
         queue.advance(self.background, self.background_keys)
         self.command.assert_called_once_with("Insert Playlist Immediate", ["Jukebox", "2", "2"])
@@ -750,24 +827,159 @@ class SongRequestTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 queue.enqueue(self.second_request())
         self.assertEqual(queue.snapshot()["queued"], ["request-1"])
+        self.assertEqual(queue.snapshot()["received"], ["request-1"])
+        self.assertNotIn("request-2", queue.seen)
 
-    def test_reset_queue_flag_clears_waiting_active_and_dedup_state(self):
-        Path(lights.DATADIR).mkdir(parents=True)
-        Path(lights.RESET_QUEUE_FLAG).touch()
+    def test_lookup_backoff_is_bounded_fifo_and_nonblocking(self):
         queue = lights.SongRequests()
         queue.enqueue(self.request)
+        queue.enqueue(self.second_request())
+        self.fpp.side_effect = RuntimeError("local FPP API 503")
+        with mock.patch.object(lights.time, "time_ns", return_value=1_700_000_000_000_000_000), mock.patch.object(
+            lights.log, "warning"
+        ) as warning, mock.patch.object(lights.time, "sleep") as sleep:
+            for attempt, now, delay in ((1, 100, 10), (2, 110, 20), (3, 130, 40)):
+                self.clock.return_value = now
+                queue.advance(self.background, self.background_keys)
+                self.assertEqual(queue.snapshot()["retry"], {
+                    "id": "request-1", "attempt": attempt, "maxRetries": 3,
+                    "retryAtMs": 1_700_000_000_000 + delay * 1000,
+                })
+                self.assertEqual(queue.retry_deadline, now + delay)
+                self.assertEqual(queue.snapshot()["queued"], ["request-1", "request-2"])
+                self.assertIsNone(queue.active)
+                self.assertIsNone(queue.last_dispatch)
+                queue.enqueue(self.request)  # Redelivery neither duplicates nor resets backoff.
+                self.clock.return_value = now + delay - 0.001
+                queue.advance(self.background, self.background_keys)
+                self.assertEqual(self.fpp.call_count, attempt)
+            self.assertEqual(warning.call_count, 3)
+            sleep.assert_not_called()
+        self.clock.return_value = 170
+        with self.assertRaisesRegex(RuntimeError, "503"):
+            queue.advance(self.background, self.background_keys)
+        self.assertEqual(self.fpp.call_count, 4)
+        self.assertEqual(queue.last_attempt, "request-1")
+        self.assertEqual(queue.snapshot()["queued"], ["request-2"])
+        self.assertIsNone(queue.snapshot()["retry"])
+        self.assertIsNone(queue.retry_deadline)
+        self.command.assert_not_called()
+        queue.enqueue(self.request)  # Exhausted IDs remain seen.
+        self.assertEqual(queue.snapshot()["queued"], ["request-2"])
+        self.fpp.side_effect = None
         queue.advance(self.background, self.background_keys)
+        self.command.assert_called_once_with("Insert Playlist Immediate", ["Jukebox", "2", "2"])
+
+    def test_success_on_each_retry_clears_state_before_command(self):
+        for failures in (1, 2, 3):
+            with self.subTest(failures=failures):
+                queue = lights.SongRequests()
+                queue.enqueue(self.request)
+                self.command.reset_mock()
+                self.fpp.side_effect = [RuntimeError("offline")] * failures + [self.playlist]
+                now = 100
+                for delay in (10, 20, 40)[:failures]:
+                    self.clock.return_value = now
+                    queue.advance(self.background, self.background_keys)
+                    now += delay
+                self.clock.return_value = now
+
+                def inserted(*args):
+                    self.assertIsNone(queue.retry)
+                    self.assertIsNone(queue.retry_deadline)
+                    self.assertIsNotNone(queue.active)
+
+                self.command.side_effect = inserted
+                queue.advance(self.background, self.background_keys)
+                self.command.assert_called_once()
+                self.assertEqual(queue.snapshot()["queued"], [])
+                queue.advance(self.playing(self.candy), self.background_keys)
+                self.assertTrue(queue.snapshot()["started"])
+
+    def test_local_http_and_json_lookup_errors_are_transient(self):
+        self.fpp_patch.stop()  # Exercise the real local API wrapper, not a mocked RuntimeError.
+        for error in (urllib.error.HTTPError(lights.FPP, 503, "Unavailable", {}, None),
+                      json.JSONDecodeError("invalid JSON", "?", 0)):
+            with self.subTest(error=type(error).__name__), mock.patch.object(lights, "http", side_effect=error):
+                queue = lights.SongRequests()
+                queue.enqueue(self.request)
+                queue.advance(self.background, self.background_keys)
+                self.assertEqual(queue.snapshot()["retry"]["attempt"], 1)
+                self.assertEqual(queue.snapshot()["queued"], ["request-1"])
+                self.command.assert_not_called()
+
+    def test_permanent_mapping_error_after_transient_drops_and_clears_retry(self):
+        queue = lights.SongRequests()
+        queue.enqueue(self.request)
+        queue.enqueue(self.second_request())
+        self.fpp.side_effect = [RuntimeError("offline"), {"mainPlaylist": [self.fancy]}, self.playlist]
+        queue.advance(self.background, self.background_keys)
+        self.clock.return_value = 110
+        with self.assertRaises(ValueError):
+            queue.advance(self.background, self.background_keys)
+        self.assertIsNone(queue.retry)
+        self.assertIsNone(queue.retry_deadline)
+        self.assertIsNone(queue.active)
+        self.command.assert_not_called()
+        queue.advance(self.background, self.background_keys)
+        self.command.assert_called_once_with("Insert Playlist Immediate", ["Jukebox", "2", "2"])
+
+    def test_snapshot_session_and_bounded_recent_received_preserve_dedup(self):
+        queue = lights.SongRequests()
+        self.assertRegex(queue.snapshot()["sessionId"], r"^[0-9a-f]{32}$")
+        self.assertNotEqual(queue.session_id, lights.SongRequests().session_id)
+        self.assertEqual(queue.snapshot()["received"], [])
+        self.assertIsNone(queue.snapshot()["retry"])
+        for index in range(105):
+            queue.enqueue(dict(self.request, requestId=str(index)))
+            queue.waiting.popleft()  # Simulate draining without playing 105 tracks.
+        snapshot = queue.snapshot()
+        self.assertEqual(snapshot["received"], [str(index) for index in range(5, 105)])
+        queue.enqueue(dict(self.request, requestId="0"))  # Eviction must not weaken same-ID dedup.
+        self.assertEqual(queue.snapshot(), snapshot)
+        snapshot["received"].clear()
+        self.assertEqual(len(queue.snapshot()["received"]), 100)
+
+    def test_reset_queue_flag_clears_waiting_active_and_dedup_state(self):
+        Path(lights.RESET_QUEUE_FLAG).touch()
+        queue = lights.SongRequests()
+        session_id = queue.session_id
+        queue.enqueue(self.request)
+        queue.advance(self.background, self.background_keys)
+        queue.enqueue(self.second_request())
         self.assertTrue(lights.check_reset_queue(queue))
         self.assertFalse(Path(lights.RESET_QUEUE_FLAG).exists())
-        self.assertEqual(queue.snapshot(), {"queued": [], "active": None, "started": False})
+        self.assertNotEqual(queue.session_id, session_id)
+        self.assertEqual(queue.snapshot(), {"queued": [], "active": None, "started": False,
+                                            "sessionId": queue.session_id, "received": [], "retry": None})
         queue.enqueue(self.request)  # requestId is no longer seen as a duplicate.
         self.assertEqual(queue.snapshot()["queued"], ["request-1"])
+
+    def test_reset_clears_pending_retry_and_rotates_session(self):
+        queue = lights.SongRequests()
+        queue.enqueue(self.request)
+        self.fpp.side_effect = RuntimeError("503")
+        queue.advance(self.background, self.background_keys)
+        session_id = queue.session_id
+        with mock.patch.object(lights.os, "remove"):
+            self.assertTrue(lights.check_reset_queue(queue))
+        self.assertNotEqual(queue.session_id, session_id)
+        self.assertIsNone(queue.retry_deadline)
+        self.assertIsNone(queue.last_attempt)
+        self.assertEqual(queue.seen, set())
+        self.assertEqual(queue.snapshot()["received"], [])
+        self.assertIsNone(queue.snapshot()["retry"])
+        queue.enqueue(self.request)
+        self.fpp.side_effect = None
+        queue.advance(self.background, self.background_keys)
+        self.command.assert_called_once()
 
     def test_no_reset_queue_flag_is_a_noop(self):
         queue = lights.SongRequests()
         queue.enqueue(self.request)
+        before = queue.snapshot()
         self.assertFalse(lights.check_reset_queue(queue))
-        self.assertEqual(queue.snapshot()["queued"], ["request-1"])
+        self.assertEqual(queue.snapshot(), before)
 
 @unittest.skipUnless(os.name == "posix" and Path("/proc/self/cmdline").exists(), "requires Linux and Bash")
 class StartupTests(unittest.TestCase):

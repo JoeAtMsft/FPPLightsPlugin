@@ -34,6 +34,8 @@ See [APP-INTEGRATION.md](APP-INTEGRATION.md) for the version 2 status contract, 
 
 The website must use the `singleSongQueueV1` capability and request contract in [APP-INTEGRATION.md](APP-INTEGRATION.md). Playlist-only requests are rejected. The helper's queue/deduplication is in memory, not restart-persistent; the app must retain a durable request record and reconcile restarts/errors. Song tagging/grouping and friendly display names are website features; the plugin only supplies the canonical sequence/media/title identity.
 
+The additional `requestDeliveryV1` capability exposes `requestQueue.sessionId`, the last 100 accepted IDs in `received`, and pending lookup `retry` metadata (`id`, scheduled `attempt`, `maxRetries: 3`, advisory UTC `retryAtMs`). Transient local API/JSON failures **before insertion** hold the FIFO head and retry after 10/20/40 seconds without sleeping. A fourth lookup failure drops/reports that ID; permanent mapping errors fail immediately. Success clears retry state. An ambiguous insertion-command failure retains the active request and **never retries**. Helper restart or the scheduler queue-reset sentinel rotates the session and clears receipt/retry/dedup state; reconcile backend delivery rather than blindly replaying requests. See [APP-INTEGRATION.md](APP-INTEGRATION.md) for the full contract.
+
 ## Volume control
 
 - The website can reply to a status POST with an optional `"volume"` field (an integer 0-100) to set the player's output volume, the same way `"play"` selects a song. There is no volume control on the plugin's own settings page; the site admin is the only source of a desired volume.

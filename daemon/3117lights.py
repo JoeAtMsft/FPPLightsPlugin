@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections import deque
 
 REPO = "3117Lights"
@@ -32,6 +33,7 @@ BACKGROUND_PLAYLIST = "Post-Show"
 REQUEST_PLAYLIST = "Jukebox"
 SHOW_PLAYLIST = "Show"
 MAX_QUEUED_REQUESTS = 100
+REQUEST_LOOKUP_BACKOFF_SECONDS = (10, 20, 40)
 CATALOG_REFRESH_SECONDS = 10
 
 stop = threading.Event()
@@ -198,7 +200,7 @@ def fpp_status():
 
     return {
         "schemaVersion": 2,
-        "capabilities": ["singleSongQueueV1"],
+        "capabilities": ["singleSongQueueV1", "requestDeliveryV1"],
         "playing": st.get("status_name", "idle") != "idle",
         "paused": st.get("status_name") == "paused",
         "status": st.get("status_name", "idle"),
@@ -335,6 +337,10 @@ class SongRequests:
     def __init__(self, background_playlist=BACKGROUND_PLAYLIST, request_playlist=REQUEST_PLAYLIST):
         self.waiting = deque()
         self.seen = set()
+        self.session_id = uuid.uuid4().hex
+        self.received = deque(maxlen=100)
+        self.retry = None
+        self.retry_deadline = None
         self.active = None
         self.last_dispatch = None
         self.last_attempt = None
@@ -349,11 +355,14 @@ class SongRequests:
             raise ValueError("song request queue is full")
         self.waiting.append(dict(req))
         self.seen.add(req["requestId"])
+        self.received.append(req["requestId"])
 
     def snapshot(self):
         return {"queued": [req["requestId"] for req in self.waiting],
                 "active": self.active["request"]["requestId"] if self.active else None,
-                "started": bool(self.active and self.active["started"])}
+            "started": bool(self.active and self.active["started"]),
+            "sessionId": self.session_id, "received": list(self.received),
+            "retry": dict(self.retry) if self.retry else None}
 
     def advance(self, status, background_keys):
         if self.active:
@@ -379,9 +388,32 @@ class SongRequests:
         now = time.monotonic()
         if self.last_dispatch is not None and now - self.last_dispatch < MIN_START_GAP_SECONDS:
             return
+        if self.retry_deadline is not None and now < self.retry_deadline:
+            return
         req = self.waiting.popleft()
         self.last_attempt = req["requestId"]
-        index, media = request_item(req)
+        try:
+            index, media = request_item(req)
+        except RuntimeError as e:
+            attempt = self.retry["attempt"] if self.retry else 0
+            if attempt >= len(REQUEST_LOOKUP_BACKOFF_SECONDS):
+                self.retry = None
+                self.retry_deadline = None
+                raise
+            delay = REQUEST_LOOKUP_BACKOFF_SECONDS[attempt]
+            self.waiting.appendleft(req)
+            self.retry_deadline = time.monotonic() + delay
+            self.retry = {"id": req["requestId"], "attempt": attempt + 1,
+                          "maxRetries": 3, "retryAtMs": time.time_ns() // 1_000_000 + delay * 1000}
+            log.warning("request %s lookup failed; retry %d/3 in %ds: %s",
+                        req["requestId"], attempt + 1, delay, e)
+            return
+        except ValueError:
+            self.retry = None
+            self.retry_deadline = None
+            raise
+        self.retry = None
+        self.retry_deadline = None
         # Reserve before the network call: an ambiguous failure must not cause another insertion.
         self.active = {"request": req, "started": False, "media": media,
                    "awaitingReplay": (status.get("playlist") == req["playlist"]
@@ -402,6 +434,10 @@ def check_reset_queue(requests):
         return False
     requests.waiting.clear()
     requests.seen.clear()
+    requests.session_id = uuid.uuid4().hex
+    requests.received.clear()
+    requests.retry = None
+    requests.retry_deadline = None
     requests.active = None
     requests.last_attempt = None
     return True
